@@ -1,23 +1,17 @@
 """
-FX & GOLD SIGNAL TERMINAL PRO (Order-Flow + Dual-Groq Edition)
-==============================================================
-Live trend / bias / BUY-SELL-WAIT signals with Stop-Loss, Take-Profit (TP1/TP2/TP3), Order-Flow
-(Buyer vs Seller volume & pressure), VIX & Momentum regime, embedded OANDA live chart (thefreechart.com),
-and Dual-Groq AI analysis (`openai/gpt-oss-20b` for fast news/calendar scoring + `openai/gpt-oss-120b`
-for deep trade-desk & macro synthesis).
+FX & GOLD INSTITUTIONAL SIGNAL TERMINAL PRO
+===========================================
+Live trend / bias / BUY-SELL / WAIT (NO TRADE) engine with Stop-Loss, Take-Profit (TP1/TP2/TP3),
+Order Flow & Institutional Analysis (CME/COMEX Futures Volume, CVD Delta, VWAP, Liquidity Sweeps,
+Fair Value Gaps), Technical Multi-Timeframe Scoring, Fundamental & Central-Bank Intelligence,
+Walk-Forward Validated ML, and Dual-Model Groq AI:
+  * openai/gpt-oss-20b  -> fast, low-latency continuous news & institutional headline scoring
+  * openai/gpt-oss-120b -> deep institutional trade-desk briefings & macro/central-bank synthesis
 
 Run:
     pip install -r requirements.txt
     export GROQ_API_KEY="gsk_..."   # optional, or enter in sidebar
     streamlit run app.py
-
-Data Sources:
-  * Gold Live Chart ........ Embedded OANDA:XAUUSD via thefreechart.com
-  * Gold Order Flow & Ticks. Binance PAXGUSDT spot-gold proxy (real taker buy/sell volume & L2 order book)
-                             with automatic fallback to Yahoo Finance (XAUUSD=X / GC=F)
-  * FX Prices & Volume ..... Yahoo Finance (1m, 15m, 1h, 4h, 1D) + intrabar buying/selling pressure
-  * Macro & VIX ............ DXY, US 10Y yield, VIX, S&P 500, WTI Oil, Copper
-  * News & Calendar ........ RSS feeds + Forex Factory weekly JSON + Groq LLM sentiment
 """
 import hashlib
 import json
@@ -38,7 +32,6 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
-import streamlit.components.v1 as components
 import yfinance as yf
 from groq import Groq
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -49,12 +42,12 @@ try:
 except Exception:  # pragma: no cover
     ZoneInfo = None
 
-UA = "Mozilla/5.0 (compatible; FXSignalTerminalPro/3.0)"
+UA = "Mozilla/5.0 (compatible; FXInstitutionalTerminal/3.0)"
 DB_PATH = os.environ.get("FXT_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fx_terminal.db"))
 
+# Dual Groq Models: fast 20B for continuous scoring, deep 120B for institutional briefings
 GROQ_MODEL_FAST = "openai/gpt-oss-20b"
 GROQ_MODEL_DEEP = "openai/gpt-oss-120b"
-FREECHART_GOLD_URL = "https://thefreechart.com/chart?layout=l_b2bbd3ba-5da6-4d70-9243-d971b4167e88&symbol=OANDA:XAUUSD"
 
 CCYS = ["USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD"]
 ALL_PAIRS = [
@@ -65,22 +58,91 @@ ALL_PAIRS = [
     "CADJPY", "CADCHF", "CHFJPY",
 ]
 MAJORS = ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "NZDUSD", "USDCAD"]
-INSTR = {"XAUUSD": dict(tickers=["PAXGUSDT", "XAUUSD=X", "GC=F"], base="XAU", quote="USD")}
+
+# CME Futures proxies for genuine volume / order-flow analysis
+CME_FUTURES = {
+    "XAU": ("GC=F", 1),
+    "EUR": ("6E=F", 1),
+    "GBP": ("6B=F", 1),
+    "JPY": ("6J=F", 1),
+    "AUD": ("6A=F", 1),
+    "CAD": ("6C=F", 1),
+    "CHF": ("6S=F", 1),
+    "NZD": ("6N=F", 1),
+}
+
+INSTR = {"XAUUSD": dict(tickers=["XAUUSD=X", "GC=F"], base="XAU", quote="USD", fut="GC=F")}
 for _p in ALL_PAIRS:
-    INSTR[_p] = dict(tickers=[_p + "=X"], base=_p[:3], quote=_p[3:])
-MACRO = {"DXY": "DX-Y.NYB", "US10Y": "^TNX", "VIX": "^VIX", "SPX": "^GSPC", "OIL": "CL=F", "COPPER": "HG=F"}
+    _b, _q = _p[:3], _p[3:]
+    _fut = CME_FUTURES.get(_b, (None, 1))[0] or CME_FUTURES.get(_q, (None, 1))[0]
+    INSTR[_p] = dict(tickers=[_p + "=X"], base=_b, quote=_q, fut=_fut)
+
+MACRO = {
+    "DXY": "DX-Y.NYB",
+    "US10Y": "^TNX",
+    "VIX": "^VIX",
+    "SPX": "^GSPC",
+    "OIL": "CL=F",
+    "COPPER": "HG=F",
+    "SILVER": "SI=F",
+}
 
 STYLES = {
-    "Scalp (15m)": ("15m", {"15m": .40, "1h": .35, "4h": .15, "1D": .10}),
-    "Intraday (1h)": ("1h", {"15m": .15, "1h": .35, "4h": .30, "1D": .20}),
-    "Swing (4h)": ("4h", {"15m": .05, "1h": .20, "4h": .40, "1D": .35}),
-    "Position (1D)": ("1D", {"15m": .00, "1h": .10, "4h": .30, "1D": .60}),
+    "Scalp (15m)": ("15m", {"15m": 0.40, "1h": 0.35, "4h": 0.15, "1D": 0.10}),
+    "Intraday (1h)": ("1h", {"15m": 0.15, "1h": 0.35, "4h": 0.30, "1D": 0.20}),
+    "Swing (4h)": ("4h", {"15m": 0.05, "1h": 0.20, "4h": 0.40, "1D": 0.35}),
+    "Position (1D)": ("1D", {"15m": 0.00, "1h": 0.10, "4h": 0.30, "1D": 0.60}),
 }
 HORIZON = {"15m": 48, "1h": 24, "4h": 18, "1D": 12}
 TF_SEC = {"15m": 900, "1h": 3600, "4h": 14400, "1D": 86400}
 TRAIN_SRC = {"15m": ("15m", "60d"), "1h": ("1h", "730d"), "4h": ("1h", "730d"), "1D": ("1d", "10y")}
-FEATS = ["score", "d20", "d50", "d200", "s2050", "s50200", "rsi", "adx", "di", "macdh", "k", "pb",
-         "r1", "r3", "r10", "r30", "volr", "rng", "htf", "hs", "hc", "dow"]
+FEATS = [
+    "score", "d20", "d50", "d200", "s2050", "s50200", "rsi", "adx", "di", "macdh", "k", "pb",
+    "r1", "r3", "r10", "r30", "volr", "rng", "htf", "hs", "hc", "dow",
+]
+
+# Official Institutional, Charting, Gold & Central-Bank Reference Directory
+REFERENCE_LINKS = {
+    "Live Terminals & Charts": [
+        ("MacroDesk Pro", "https://macrodeskpro.streamlit.app/", "Macro & FX dashboard"),
+        ("Tradfye Terminal", "https://tradfye.com/terminal", "Multi-asset terminal"),
+        ("TheFreeChart (XAUUSD)", "https://thefreechart.com/chart?layout=l_80884602-b674-410f-8f9e-47f038ec8d12&symbol=OANDA:XAUUSD", "OANDA XAUUSD live chart"),
+        ("HeatCharting (XAUUSDT)", "https://heatcharting.com/chart/XAUUSDT", "Order-flow / heatmap chart"),
+        ("TradingView", "https://www.tradingview.com/", "Charts, indicators, technical analysis"),
+        ("StockCharts", "https://stockcharts.com/", "Technical & intermarket analysis"),
+        ("Koyfin", "https://www.koyfin.com/", "Financial charts & macro dashboards"),
+    ],
+    "Gold Institutional & Futures": [
+        ("CME Group / COMEX", "https://www.cmegroup.com/markets/metals/precious/gold.html", "Gold futures, OI, volume, COT, options"),
+        ("World Gold Council (Goldhub)", "https://www.gold.org/goldhub", "Central-bank purchases, ETF flows, demand"),
+        ("LBMA", "https://www.lbma.org.uk/prices-and-data/precious-metal-prices", "London bullion benchmarks & standards"),
+        ("Kitco News", "https://www.kitco.com/news/gold", "Live gold/silver prices & commentary"),
+        ("ICE Connect", "https://www.ice.com/", "Benchmark data & derivatives infrastructure"),
+        ("Barchart", "https://www.barchart.com/futures/quotes/GC*0/overview", "Futures, options & market statistics"),
+    ],
+    "FX News & Macro Calendars": [
+        ("FXStreet", "https://www.fxstreet.com/", "Forex & gold analysis and breaking news"),
+        ("ForexLive", "https://www.forexlive.com/", "Real-time FX market commentary"),
+        ("Investing.com", "https://www.investing.com/economic-calendar/", "Economic calendar, FX & gold analysis"),
+        ("Trading Economics", "https://tradingeconomics.com/", "Macroeconomic data & forecasts"),
+        ("DailyFX", "https://www.dailyfx.com/", "Forex & commodity analysis"),
+        ("MarketWatch", "https://www.marketwatch.com/", "Financial market news"),
+    ],
+    "Central Banks & Official Intelligence": [
+        ("Federal Reserve (FED)", "https://www.federalreserve.gov/", "Interest rates, FOMC decisions, speeches"),
+        ("FOMC Calendar", "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm", "Rate decisions, minutes & statements"),
+        ("St. Louis FED (FRED)", "https://fred.stlouisfed.org/", "Inflation, yields, employment & macro data"),
+        ("US BLS", "https://www.bls.gov/", "CPI, PPI, NFP & unemployment"),
+        ("US BEA", "https://www.bea.gov/", "GDP & PCE inflation"),
+        ("US Treasury", "https://home.treasury.gov/", "Treasury yields, auctions & debt"),
+        ("ECB", "https://www.ecb.europa.eu/", "Eurozone rates & monetary policy"),
+        ("Bank of England (BOE)", "https://www.bankofengland.co.uk/", "GBP monetary policy"),
+        ("Bank of Japan (BOJ)", "https://www.boj.or.jp/en/", "JPY monetary policy"),
+        ("Swiss National Bank (SNB)", "https://www.snb.ch/en/", "CHF monetary policy"),
+        ("Reserve Bank of Australia (RBA)", "https://www.rba.gov.au/", "AUD monetary policy"),
+        ("Bank of Canada (BOC)", "https://www.bankofcanada.ca/", "CAD monetary policy"),
+    ],
+}
 
 
 def feats_for(tf):
@@ -88,7 +150,7 @@ def feats_for(tf):
 
 
 def clip(x, lo=-1.0, hi=1.0):
-    return max(lo, min(hi, x))
+    return max(lo, min(hi, float(x)))
 
 
 def utcnow():
@@ -142,7 +204,8 @@ def load_prices(ticker, interval):
     if not rows:
         return pd.DataFrame()
     a = np.array(rows, dtype=float)
-    return pd.DataFrame(a[:, 1:], columns=["Open", "High", "Low", "Close"], index=pd.to_datetime(a[:, 0].astype("int64"), unit="s", utc=True))
+    return pd.DataFrame(a[:, 1:], columns=["Open", "High", "Low", "Close"],
+                        index=pd.to_datetime(a[:, 0].astype("int64"), unit="s", utc=True))
 
 
 def persist_news(tagged):
@@ -178,7 +241,7 @@ def cached(key, ttl, fn):
     val = fn()
     with LOCK:
         STORE[key] = (now, val)
-        if len(STORE) > 800:
+        if len(STORE) > 1000:
             for k in [k for k, (t, _) in STORE.items() if now - t > 3600]:
                 STORE.pop(k, None)
     return val
@@ -190,7 +253,7 @@ def forget(prefix):
             STORE.pop(k, None)
 
 
-# =============================================================================== Groq Dual-Model AI
+# =============================================================================== Dual-Model Groq AI
 def resolve_groq_key(user_key=""):
     if user_key and user_key.strip():
         return user_key.strip()
@@ -203,63 +266,161 @@ def resolve_groq_key(user_key=""):
         return ""
 
 
-def groq_chat(api_key, model, system_prompt, user_prompt, temperature=0.2, max_tokens=800, json_mode=False):
+# =============================================================================== Broker / MT5 (MetaApi REST)
+def resolve_secret(name, user_val=""):
+    if user_val and user_val.strip():
+        return user_val.strip()
+    env_v = os.environ.get(name, "").strip()
+    if env_v:
+        return env_v
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except Exception:
+        return ""
+
+
+def get_broker_account(token, account_id, region="singapore"):
+    """Fetch live MT5 account balance/equity via MetaApi REST (works on Linux/Streamlit Cloud)."""
+    if not token or not account_id:
+        return None
+    def _run():
+        url = f"https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}/account-information"
+        try:
+            r = requests.get(url, headers={"auth-token": token}, timeout=5)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return None
+    return cached(("mt5_acct", account_id, region), 15, _run)
+
+
+def get_broker_price(sym, token, account_id, region="singapore"):
+    """Fetch live MT5 Bid/Ask/Spread from connected broker (e.g., VantageMarkets-Demo) via MetaApi REST."""
+    if not token or not account_id:
+        return None
+    def _run():
+        url = f"https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}/symbols/{sym}/current-price"
+        try:
+            r = requests.get(url, headers={"auth-token": token}, timeout=3)
+            if r.status_code == 200:
+                d = r.json()
+                bid, ask = float(d.get("bid", 0)), float(d.get("ask", 0))
+                if bid > 0 and ask > 0:
+                    return {"bid": bid, "ask": ask, "mid": (bid + ask) / 2.0, "spread": ask - bid, "ts": utcnow()}
+        except Exception:
+            pass
+        return None
+    return cached(("mt5_px", sym, account_id, region), 5, _run)
+
+
+def get_broker_positions(token, account_id, region="singapore"):
+    """Fetch open MT5 positions via MetaApi REST."""
+    if not token or not account_id:
+        return []
+    def _run():
+        url = f"https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}/positions"
+        try:
+            r = requests.get(url, headers={"auth-token": token}, timeout=5)
+            if r.status_code == 200 and isinstance(r.json(), list):
+                return r.json()
+        except Exception:
+            pass
+        return []
+    return cached(("mt5_pos", account_id, region), 8, _run)
+
+
+def execute_mt5_trade(sym, side, lots, sl, tp, token, account_id, region="singapore", comment="MacroPulseFX"):
+    """Execute a live MARKET BUY/SELL order with SL & TP on MT5 via MetaApi REST."""
+    if not token or not account_id:
+        return {"ok": False, "error": "Missing MetaApi Token or Account ID."}
+    digits = 2 if sym.startswith("XAU") else 3 if "JPY" in sym else 5
+    vol = max(0.01, round(float(lots), 2))
+    payload = {
+        "actionType": "ORDER_TYPE_BUY" if side == 1 else "ORDER_TYPE_SELL",
+        "symbol": sym,
+        "volume": vol,
+        "stopLoss": round(float(sl), digits),
+        "takeProfit": round(float(tp), digits),
+        "comment": comment,
+    }
+    url = f"https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}/trade"
+    try:
+        r = requests.post(url, headers={"auth-token": token, "Content-Type": "application/json"}, json=payload, timeout=10)
+        data = r.json() if r.content else {}
+        if r.status_code in (200, 201) and data.get("stringCode") in (None, "TRADE_RETCODE_DONE", "ERR_NO_ERROR"):
+            forget("mt5_pos")
+            forget("mt5_acct")
+            return {"ok": True, "data": data, "volume": vol}
+        return {"ok": False, "error": data.get("message") or f"HTTP {r.status_code}: {data}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def groq_chat(api_key, system_prompt, user_prompt, model=GROQ_MODEL_DEEP, temperature=0.2, max_tokens=900, json_mode=False):
     if not api_key:
         raise ValueError("Missing GROQ_API_KEY.")
     client = Groq(api_key=api_key)
-    kwargs = dict(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=temperature,
-        max_completion_tokens=max_tokens,
-    )
-    if json_mode:
-        kwargs["response_format"] = {"type": "json_object"}
-    resp = client.chat.completions.create(**kwargs)
-    return (resp.choices[0].message.content or "").strip()
+    models_to_try = [model, GROQ_MODEL_FAST if model == GROQ_MODEL_DEEP else GROQ_MODEL_DEEP]
+    last_exc = None
+    for m in models_to_try:
+        try:
+            kwargs = dict(
+                model=m,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=temperature,
+                max_completion_tokens=max_tokens,
+            )
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            resp = client.chat.completions.create(**kwargs)
+            return (resp.choices[0].message.content or "").strip(), m
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
 
 
 def score_news_groq(items, api_key):
-    """Fast Tier (openai/gpt-oss-20b): score currency/gold sentiment from recent headlines."""
+    """Use fast Groq openai/gpt-oss-20b to score currency & gold sentiment from breaking headlines."""
     if not items or not api_key:
         return None
-    sample = items[:30]
+    sample = items[:35]
     digest = hashlib.sha256("\n".join(it["title"] for it in sample).encode()).hexdigest()[:16]
 
     def _run():
         lines = [f"{i + 1}. [{it['src']}] {it['title']}" for i, it in enumerate(sample)]
         sys_p = (
-            "You are a fast FX & Gold macro news parser. Score the net directional sentiment of the provided "
-            "headlines for USD, EUR, GBP, JPY, CHF, AUD, NZD, CAD, XAU. "
+            "You are a fast institutional FX & Gold news-desk engine. Score the net directional sentiment of the "
+            "provided headlines for each currency/metal: USD, EUR, GBP, JPY, CHF, AUD, NZD, CAD, XAU. "
+            "Weight central-bank policy (FED/ECB/BOE/BOJ/SNB/RBA/BOC), CPI/NFP/GDP, yields, ETF flows, and geopolitical risk. "
             "Return ONLY valid JSON with keys: "
-            "'scores' (object mapping each symbol to a float in [-1.0, 1.0]) and "
-            "'notes' (object mapping symbols with |score| >= 0.15 to a concise 1-sentence reason)."
+            "'scores' (object mapping each symbol to a float in [-1.0, 1.0], +1 strongly bullish/hawkish, -1 strongly bearish/dovish, 0.0 neutral) and "
+            "'notes' (object mapping symbols with |score| >= 0.15 to a concise 1-sentence driver)."
         )
         usr_p = "Headlines (newest first):\n" + "\n".join(lines)
         try:
-            raw = groq_chat(api_key, GROQ_MODEL_FAST, sys_p, usr_p, temperature=0.1, max_tokens=700, json_mode=True)
+            raw, used_model = groq_chat(api_key, sys_p, usr_p, model=GROQ_MODEL_FAST, temperature=0.1, max_tokens=750, json_mode=True)
             data = json.loads(raw)
             raw_scores = data.get("scores", {})
             scores = {k: clip(float(raw_scores.get(k, 0.0))) for k in TAGS}
             notes = {k: str(v) for k, v in data.get("notes", {}).items() if k in TAGS}
-            return {"scores": scores, "notes": notes, "err": None}
+            return {"scores": scores, "notes": notes, "model": used_model, "err": None}
         except Exception as exc:
-            return {"scores": None, "notes": {}, "err": f"Groq ({GROQ_MODEL_FAST}) fallback: {exc}"}
+            return {"scores": None, "notes": {}, "model": None, "err": f"Groq sentiment fallback ({type(exc).__name__}: {exc})"}
 
-    return cached(("groq_news", digest), 600, _run)
+    return cached(("groq_news", digest), 300, _run)
 
 
 def groq_signal_brief(a, ctx, cfg, api_key):
-    """Deep Tier (openai/gpt-oss-120b): grounded trade-desk briefing combining tech, order flow, VIX & macro."""
+    """Deep institutional trade-desk briefing using openai/gpt-oss-120b."""
     tr = a.get("trade")
     ml = a.get("ml")
     sym = a["sym"]
-    of = a["order_flow"]
-    vix = ctx["macro"].get("VIX")
-    relevant_news = [it["title"] for it in ctx["tagged"] if sym[:3] in it["tags"] or sym[3:] in it["tags"]][:6]
+    inst = a.get("inst", {})
+    relevant_news = [it["title"] for it in ctx["tagged"] if sym[:3] in it["tags"] or sym[3:] in it["tags"]][:8]
     payload = {
         "symbol": sym,
         "style": cfg["style"],
@@ -267,44 +428,50 @@ def groq_signal_brief(a, ctx, cfg, api_key):
         "signal": a["signal"],
         "confidence": a["conf"],
         "live_price": round(a["price"], 5),
-        "feed_source": a["tk"],
+        "price_source": a.get("price_src", "Yahoo"),
+        "feed_age_sec": round(a["age"] * 60, 1),
         "combined_score": round(a["final"], 1),
         "technical_score": round(a["tech_total"], 1),
-        "order_flow": {
-            "source_type": of["source_type"],
-            "buyer_pct": round(of["buy_pct"], 1),
-            "seller_pct": round(of["sell_pct"], 1),
-            "buyer_volume": round(of["buy_vol"], 2),
-            "seller_volume": round(of["sell_vol"], 2),
-            "net_delta": round(of["net_delta"], 2),
-            "order_book_bid_pct": round(of["ob_bid_pct"], 1) if of.get("ob_bid_pct") is not None else None,
-            "momentum_atr": round(of["momentum"], 2),
-        },
-        "vix": {"last": round(vix["last"], 2), "chg1_pct": round(vix["chg1"], 2), "regime": a["vix_regime"]} if vix else None,
+        "institutional_orderflow_score": round(a["inst_total"], 1),
         "fundamental_score": round(a["fund"], 1),
+        "order_flow_metrics": {
+            "futures_proxy": inst.get("fut_ticker"),
+            "cvd_bias": round(inst.get("cvd_bias", 0.0), 2),
+            "vwap_z": round(inst.get("vwap_z", 0.0), 2),
+            "vol_ratio": round(inst["vol_ratio"], 2) if inst.get("vol_ratio") is not None else None,
+            "liquidity_sweep": inst.get("sweep", "None"),
+            "fvg_bias": inst.get("fvg_label", "Neutral"),
+            "futures_spot_basis": round(inst.get("basis", 0.0), 2) if inst.get("basis") is not None else None,
+        },
         "fundamental_parts": {"macro": round(a["parts"][0], 2), "news": round(a["parts"][1], 2), "calendar": round(a["parts"][2], 2)},
+        "timeframes": {tf: {"trend": v["trend"], "score": round(v["score"], 1), "rsi": round(v["rsi"], 1), "adx": round(v["adx"], 1)}
+                       for tf, v in a["tech"].items()},
         "blocks": a["blocks"],
+        "levels": {"support": a["sup"], "resistance": a["res"], "vwap": inst.get("vwap"), "atr": round(a["atr"], 5)},
         "trade_setup": {
             "side": "LONG" if tr["side"] == 1 else "SHORT",
             "entry": tr["entry"], "sl": tr["sl"], "tp1": tr["tps"][0], "tp2": tr["tps"][1], "tp3": tr["tps"][2],
             "rr": tr["rr"], "lots": round(a["lots"], 2) if a["lots"] else None, "risk_usd": round(a["risk_usd"], 2),
         } if tr else None,
-        "ml_model": {"p_long": round(ml["pL"], 3), "p_short": round(ml["pS"], 3), "validated": ml["validated"]} if ml else None,
+        "ml_model": {"p_long": round(ml["pL"], 3), "p_short": round(ml["pS"], 3), "ev_long": round(ml["evL"], 2),
+                     "ev_short": round(ml["evS"], 2), "validated": ml["validated"]} if ml else None,
+        "fred_us_macro": {k: v for k, v in (ctx.get("fred") or {}).items() if v},
+        "cftc_cot_positioning": [r for r in (ctx.get("cot") or []) if sym[:3] in r["Asset"] or sym[3:] in r["Asset"] or "XAU" in r["Asset"]],
+        "gold_etf_flows": ctx.get("etf_flows") if sym == "XAUUSD" else None,
         "recent_headlines": relevant_news,
     }
     sys_p = (
-        "You are an institutional FX & Gold trading desk strategist. Write a clear, easy-to-follow 4-bullet briefing: "
-        "(1) Verdict & Trend (BUY/SELL/WAIT & why), "
-        "(2) Order Flow & Buyer/Seller Volume Dominance, "
-        "(3) VIX Volatility & Fundamental/Macro Alignment, "
-        "(4) Exact Execution Plan (Entry, SL, TP1/TP2/TP3, or why to stay out). "
-        "Cite ONLY the numbers provided in the JSON. Never invent prices or guarantee profits."
+        "You are a senior institutional FX & Gold trading desk strategist. Summarize the terminal snapshot in 4 crisp "
+        "bullet points: (1) Signal Verdict & Conviction, (2) Technical + Institutional Order-Flow Alignment (CVD, VWAP, sweeps, FVG), "
+        "(3) Central-Bank / Macro & Event Risk, (4) Execution & Invalidation Plan. "
+        "Use ONLY facts and numbers from the JSON. Never fabricate prices or guarantees."
     )
-    return groq_chat(api_key, GROQ_MODEL_DEEP, sys_p, json.dumps(payload, indent=2), temperature=0.2, max_tokens=700)
+    txt, used_m = groq_chat(api_key, sys_p, json.dumps(payload, indent=2), model=GROQ_MODEL_DEEP, temperature=0.2, max_tokens=750)
+    return f"*Generated by `{used_m}`*\n\n{txt}"
 
 
 def groq_macro_digest(ctx, api_key):
-    """Deep Tier (openai/gpt-oss-120b): global macro, VIX & news synthesis."""
+    """Deep macro & central-bank synthesis using openai/gpt-oss-120b."""
     cal = ctx["cal"]
     upcoming = []
     if not cal.empty:
@@ -316,74 +483,24 @@ def groq_macro_digest(ctx, api_key):
         "macro_impulses": ctx["macro_parts"],
         "currency_macro_scores": {k: round(v, 2) for k, v in ctx["cs"].items()},
         "news_scores": {k: round(v, 2) for k, v in ctx["news"].items()},
-        "top_headlines": [f"{it['title']} ({it['tags']})" for it in ctx["tagged"][:12]],
+        "top_headlines": [f"{it['title']} ({it['tags']})" for it in ctx["tagged"][:15]],
+        "fred_us_macro": {k: v for k, v in (ctx.get("fred") or {}).items() if v},
+        "cftc_cot_positioning": ctx.get("cot") or [],
+        "gold_etf_flows": ctx.get("etf_flows") or {},
         "upcoming_high_impact_events": upcoming,
     }
     sys_p = (
-        "You are a global macro FX & Gold strategist. Provide a crisp 4-bullet digest: "
-        "(1) Dollar & US 10Y Yield Impulse, (2) VIX Risk Regime & Gold Implications, "
-        "(3) Strongest vs Weakest Fundamental Currencies, (4) Top Upcoming Event Risks. "
-        "Use ONLY the provided JSON."
+        "You are a global macro & central-bank FX strategist. Provide a crisp 4-bullet institutional briefing covering: "
+        "(1) USD, DXY & Treasury Yield Regime (FED/FOMC), (2) Gold, Silver & Risk Appetite (COMEX/WGC drivers), "
+        "(3) Strongest vs Weakest G8 Currencies (ECB/BOE/BOJ/SNB/RBA/BOC), (4) Top Event Risks. "
+        "Stick strictly to the provided JSON."
     )
-    return groq_chat(api_key, GROQ_MODEL_DEEP, sys_p, json.dumps(payload, indent=2), temperature=0.2, max_tokens=650)
+    txt, used_m = groq_chat(api_key, sys_p, json.dumps(payload, indent=2), model=GROQ_MODEL_DEEP, temperature=0.2, max_tokens=750)
+    return f"*Generated by `{used_m}`*\n\n{txt}"
 
 
-# =============================================================================== market data + live Gold order flow
-_BINANCE_IV = {"1m": "1m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}
-_BINANCE_LIM = {"1m": 120, "15m": 250, "1h": 500, "4h": 300, "1d": 500}
-
-
-def _binance_klines(symbol, interval, limit=300):
-    """Fetch near-real-time klines with exact exchange Taker Buy Volume for PAXGUSDT (spot gold proxy)."""
-    iv = _BINANCE_IV.get(interval, interval)
-    for host in ("https://api.binance.com", "https://api.binance.us"):
-        try:
-            r = requests.get(f"{host}/api/v3/klines", params={"symbol": symbol, "interval": iv, "limit": limit},
-                             headers={"User-Agent": UA}, timeout=6)
-            if r.status_code != 200:
-                continue
-            raw = r.json()
-            if not raw or not isinstance(raw, list):
-                continue
-            rows = []
-            for k in raw:
-                tot_v = float(k[5])
-                buy_v = float(k[9])      # exact taker buy base asset volume
-                sell_v = max(0.0, tot_v - buy_v)
-                rows.append((int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4]), tot_v, buy_v, sell_v))
-            df = pd.DataFrame(rows, columns=["ts", "Open", "High", "Low", "Close", "Volume", "BuyVol", "SellVol"])
-            df.index = pd.to_datetime(df["ts"], unit="ms", utc=True)
-            return df.drop(columns=["ts"])
-        except Exception:
-            continue
-    return pd.DataFrame()
-
-
-def _binance_depth(symbol="PAXGUSDT", limit=50):
-    """Live L2 Order Book bid vs ask volume."""
-    for host in ("https://api.binance.com", "https://api.binance.us"):
-        try:
-            r = requests.get(f"{host}/api/v3/depth", params={"symbol": symbol, "limit": limit},
-                             headers={"User-Agent": UA}, timeout=5)
-            if r.status_code != 200:
-                continue
-            d = r.json()
-            bids = sum(float(q) for _, q in d.get("bids", []))
-            asks = sum(float(q) for _, q in d.get("asks", []))
-            tot = bids + asks
-            if tot > 0:
-                return {"bids": bids, "asks": asks, "bid_pct": 100.0 * bids / tot, "ask_pct": 100.0 * asks / tot}
-        except Exception:
-            continue
-    return None
-
-
+# =============================================================================== live market data (low-latency)
 def _history(ticker, interval, period):
-    if ticker == "PAXGUSDT":
-        lim = _BINANCE_LIM.get(interval, 300)
-        if period == "10y":
-            lim = 1000
-        return _binance_klines("PAXGUSDT", interval, limit=lim)
     try:
         df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
     except Exception:
@@ -394,6 +511,8 @@ def _history(ticker, interval, period):
     df = df[cols].dropna(subset=["Open", "High", "Low", "Close"])
     if "Volume" not in df.columns:
         df["Volume"] = 0.0
+    else:
+        df["Volume"] = df["Volume"].fillna(0.0)
     idx = pd.DatetimeIndex(df.index)
     df.index = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
     return df[~df.index.duplicated(keep="last")]
@@ -411,22 +530,34 @@ def to_4h(h):
     if h.empty:
         return h
     agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
-    for col in ("Volume", "BuyVol", "SellVol"):
-        if col in h.columns:
-            agg[col] = "sum"
+    if "Volume" in h.columns:
+        agg["Volume"] = "sum"
     return h.resample("4h").agg(agg).dropna(subset=["Open", "High", "Low", "Close"])
 
 
-def live_price(ticker):
-    m = fetch(ticker, "1m", "1d", ttl=15)
-    if m.empty:
+def live_price(ticker, sym=None):
+    """Near-live FX/COMEX price via Yahoo Finance 1m bars and fast_info (no synthetic or crypto proxies)."""
+    def _lp():
+        m = fetch(ticker, "1m", "1d", ttl=10)
+        yf_price, yf_ts = (float(m["Close"].iloc[-1]), m.index[-1].to_pydatetime()) if not m.empty else (None, None)
+        try:
+            fi = yf.Ticker(ticker).fast_info
+            lp = getattr(fi, "last_price", None) or (fi.get("lastPrice") if isinstance(fi, dict) else None)
+            if lp and float(lp) > 0:
+                yf_price = float(lp)
+                if yf_ts is None or (utcnow() - yf_ts).total_seconds() < 120:
+                    yf_ts = utcnow()
+        except Exception:
+            pass
+        if yf_price is not None and yf_ts is not None:
+            return yf_price, yf_ts, f"Yahoo ({ticker})"
         return None
-    return float(m["Close"].iloc[-1]), m.index[-1].to_pydatetime()
+    return cached(("lp", ticker, sym), 10, _lp)
 
 
 def pick_ticker(sym):
     for cand in INSTR[sym]["tickers"]:
-        if len(fetch(cand, "1h", "60d", ttl=90)) >= 100:
+        if len(fetch(cand, "1h", "60d", ttl=90)) >= 120:
             return cand
     return None
 
@@ -441,7 +572,7 @@ def quote_to_usd(quote):
     return float(d["Close"].iloc[-1]) if not d.empty else None
 
 
-# =============================================================================== indicators & order flow
+# =============================================================================== indicators (technical)
 def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
@@ -487,56 +618,6 @@ def indicators(df):
     return d
 
 
-def compute_order_flow(df, ticker, window=20):
-    """Compute Buyer vs Seller volume, net delta, CVD, and momentum.
-    Uses exact exchange taker buy/sell volume when available (PAXGUSDT), otherwise intrabar
-    volume-weighted pressure proxy."""
-    w = df.tail(window).copy()
-    has_exact = "BuyVol" in w.columns and "SellVol" in w.columns and w["BuyVol"].sum() > 0
-    if has_exact:
-        buy_s = w["BuyVol"].astype(float)
-        sell_s = w["SellVol"].astype(float)
-        src_type = "Exchange Taker Volume (PAXGUSDT Spot-Gold)"
-    else:
-        rng = (w["High"] - w["Low"]).replace(0, np.nan)
-        buy_frac = ((w["Close"] - w["Low"]) / rng).fillna(0.5).clip(0.0, 1.0)
-        vol = w["Volume"].astype(float) if "Volume" in w.columns and w["Volume"].sum() > 0 else (w["High"] - w["Low"]) * 10000
-        buy_s = vol * buy_frac
-        sell_s = vol * (1.0 - buy_frac)
-        src_type = "Intrabar Buying/Selling Pressure Proxy (OHLC)"
-
-    buy_vol = float(buy_s.sum())
-    sell_vol = float(sell_s.sum())
-    tot = buy_vol + sell_vol
-    buy_pct = 100.0 * buy_vol / tot if tot > 0 else 50.0
-    sell_pct = 100.0 - buy_pct
-    net_delta = buy_vol - sell_vol
-    delta_series = buy_s - sell_s
-    cvd = delta_series.cumsum()
-
-    a = atr(df).iloc[-1]
-    mom = float((df["Close"].iloc[-1] - df["Close"].iloc[-11]) / (a * 3)) if len(df) > 11 and a > 0 else 0.0
-
-    ob = cached(("ob", ticker), 15, lambda: _binance_depth("PAXGUSDT")) if ticker == "PAXGUSDT" else None
-    return {
-        "source_type": src_type,
-        "has_exact": has_exact,
-        "buy_vol": buy_vol,
-        "sell_vol": sell_vol,
-        "buy_pct": buy_pct,
-        "sell_pct": sell_pct,
-        "net_delta": net_delta,
-        "delta_series": delta_series,
-        "cvd": cvd,
-        "momentum": clip(mom),
-        "ob_bid_pct": ob["bid_pct"] if ob else None,
-        "ob_ask_pct": ob["ask_pct"] if ob else None,
-        "ob_bids": ob["bids"] if ob else None,
-        "ob_asks": ob["asks"] if ob else None,
-        "flow_score": clip((buy_pct - 50.0) / 20.0),   # -1..+1
-    }
-
-
 def score_frame(d):
     c = d["Close"]
     stack = ((d["ema20"] > d["ema50"]).astype(float) * 2 - 1 + (d["ema50"] > d["ema200"]).astype(float) * 2 - 1) / 2
@@ -570,24 +651,117 @@ def bias_label(x):
             else "Bearish" if x <= -20 else "Neutral")
 
 
-def vix_regime_label(vix_dict):
-    if not vix_dict:
-        return "Unavailable"
-    v = vix_dict["last"]
-    if v < 15:
-        return f"Low Vol ({v:.1f})"
-    if v < 22:
-        return f"Normal ({v:.1f})"
-    if v < 30:
-        return f"Elevated ({v:.1f})"
-    return f"High Stress ({v:.1f})"
-
-
 def swing_levels(d, w=5, lookback=300):
     x = d.tail(lookback)
     ph = x["High"][x["High"] == x["High"].rolling(2 * w + 1, center=True).max()]
     pl = x["Low"][x["Low"] == x["Low"].rolling(2 * w + 1, center=True).min()]
     return pl.values, ph.values
+
+
+# =============================================================================== institutional & order flow engine
+def compute_order_flow(sym, d_spot, tf, spot_price):
+    """
+    Quantitative Order Flow & Institutional Analysis (-100..+100):
+      1. CME Futures Volume & Participation (GC=F for Gold, 6E/6J/6B/6A/6C/6S/6N=F for FX)
+      2. Cumulative Volume Delta (CVD) Proxy from intrabar buying/selling pressure
+      3. Rolling Institutional VWAP & Z-Score Band Position
+      4. Liquidity Sweeps / Stop Hunts (piercing prior 20-bar high/low and rejecting)
+      5. Fair Value Gaps (FVG) / Institutional Imbalance
+      6. Futures-Spot Basis (COMEX GC=F vs XAUUSD Spot)
+    """
+    spec = INSTR[sym]
+    fut_tk = spec.get("fut")
+    inv_fut = (sym != "XAUUSD" and spec["base"] == "USD")  # e.g. USDJPY uses 6J=F (JPY/USD), so invert direction
+    d_vol = d_spot
+    used_fut = None
+    basis = None
+
+    if fut_tk:
+        interval = "15m" if tf == "15m" else "1h"
+        period = "5d" if tf == "15m" else "60d"
+        df_f = fetch(fut_tk, interval, period, ttl=60)
+        if tf == "4h" and not df_f.empty:
+            df_f = to_4h(df_f)
+        if tf == "1D":
+            df_f = fetch(fut_tk, "1d", "1y", ttl=300)
+        if not df_f.empty and (df_f["Volume"] > 0).sum() >= 25:
+            d_vol = indicators(df_f)
+            used_fut = fut_tk
+            if sym == "XAUUSD" and spot_price:
+                basis = float(df_f["Close"].iloc[-1]) - float(spot_price)
+
+    x = d_vol.tail(120).copy()
+    if len(x) < 30:
+        return {"score": 0.0, "fut_ticker": used_fut, "cvd_bias": 0.0, "vwap": None, "vwap_z": 0.0,
+                "has_real_vol": False, "vol_ratio": None, "sweep": "None", "fvg_label": "Neutral", "basis": basis}
+
+    rng = (x["High"] - x["Low"]).replace(0, np.nan)
+    # Buying vs selling pressure inside each candle: +1 close at high, -1 close at low
+    pressure = ((x["Close"] - x["Low"]) - (x["High"] - x["Close"])) / rng
+    pressure = pressure.fillna(0.0)
+    has_real_vol = bool(used_fut and (x["Volume"] > 0).sum() >= 25)
+    vol = x["Volume"].where(x["Volume"] > 0, 1.0)
+    delta = pressure * vol
+    vol_ma = vol.rolling(20, min_periods=5).mean().replace(0, 1.0)
+    vol_ratio = float(vol.iloc[-1] / vol_ma.iloc[-1]) if has_real_vol else None
+
+    # Rolling 14-bar CVD normalized by 14-bar volume
+    cvd14 = float(delta.tail(14).sum() / (vol.tail(14).sum() or 1.0))
+    cvd_bias = clip(cvd14 * 2.5)
+    if inv_fut and used_fut:
+        cvd_bias = -cvd_bias
+
+    # Rolling 48-bar Institutional VWAP
+    tp = (x["High"] + x["Low"] + x["Close"]) / 3.0
+    w_tp = (tp * vol).tail(48).sum()
+    w_v = vol.tail(48).sum() or 1.0
+    vwap_val = float(w_tp / w_v)
+    vwap_sd = float(tp.tail(48).std() or x["atr"].iloc[-1] or 1e-5)
+    vwap_z_raw = (float(x["Close"].iloc[-1]) - vwap_val) / max(vwap_sd, 1e-8)
+    vwap_z = -vwap_z_raw if (inv_fut and used_fut) else vwap_z_raw
+    vwap_score = clip(vwap_z / 1.5)
+
+    # Map VWAP back to spot scale if using spot df
+    spot_tp = (d_spot["High"] + d_spot["Low"] + d_spot["Close"]) / 3.0
+    spot_vwap = float(spot_tp.tail(48).mean()) if used_fut else vwap_val
+
+    # Liquidity Sweeps on spot chart (last 3 bars vs prior 20-bar range)
+    s_tail = d_spot.tail(25)
+    prior_hi = float(s_tail["High"].iloc[:-3].max())
+    prior_lo = float(s_tail["Low"].iloc[:-3].min())
+    rec = s_tail.tail(3)
+    bull_sweep = bool((rec["Low"].min() < prior_lo) and (rec["Close"].iloc[-1] > prior_lo))
+    bear_sweep = bool((rec["High"].max() > prior_hi) and (rec["Close"].iloc[-1] < prior_hi))
+    sweep_score = 1.0 if (bull_sweep and not bear_sweep) else -1.0 if (bear_sweep and not bull_sweep) else 0.0
+    sweep_label = "Bullish Stop-Hunt Reversal" if sweep_score > 0 else "Bearish Stop-Hunt Reversal" if sweep_score < 0 else "None"
+
+    # Fair Value Gaps (FVG) on last 12 spot bars
+    fvg_b, fvg_s = 0, 0
+    s_fvg = d_spot.tail(14)
+    for idx in range(2, len(s_fvg)):
+        if s_fvg["Low"].iloc[idx] > s_fvg["High"].iloc[idx - 2]:
+            fvg_b += 1
+        elif s_fvg["High"].iloc[idx] < s_fvg["Low"].iloc[idx - 2]:
+            fvg_s += 1
+    fvg_score = clip((fvg_b - fvg_s) / 2.0)
+    fvg_label = f"Bullish ({fvg_b} vs {fvg_s})" if fvg_score > 0.2 else f"Bearish ({fvg_s} vs {fvg_b})" if fvg_score < -0.2 else "Balanced"
+
+    vol_boost = min(1.3, max(0.7, vol_ratio)) if vol_ratio is not None else 0.85
+    inst_raw = 0.40 * cvd_bias * vol_boost + 0.25 * vwap_score + 0.20 * sweep_score + 0.15 * fvg_score
+    inst_score = 100.0 * clip(inst_raw)
+
+    return {
+        "score": inst_score,
+        "fut_ticker": used_fut,
+        "has_real_vol": has_real_vol,
+        "cvd_bias": cvd_bias,
+        "vwap": spot_vwap,
+        "vwap_z": vwap_z,
+        "vol_ratio": vol_ratio,
+        "sweep": sweep_label,
+        "fvg_label": fvg_label,
+        "basis": basis,
+    }
 
 
 # =============================================================================== fundamentals: macro
@@ -601,9 +775,14 @@ def get_macro():
         if k == "US10Y" and c.iloc[-1] > 20:
             c = c / 10
         last = float(c.iloc[-1])
-        return k, {"last": last, "chg1": (last / float(c.iloc[-2]) - 1) * 100, "chg5": (last / float(c.iloc[-6]) - 1) * 100,
-                   "bp1": (last - float(c.iloc[-2])) * 100, "bp5": (last - float(c.iloc[-6])) * 100}
-    with ThreadPoolExecutor(max_workers=6) as ex:
+        return k, {
+            "last": last,
+            "chg1": (last / float(c.iloc[-2]) - 1) * 100,
+            "chg5": (last / float(c.iloc[-6]) - 1) * 100,
+            "bp1": (last - float(c.iloc[-2])) * 100,
+            "bp5": (last - float(c.iloc[-6])) * 100,
+        }
+    with ThreadPoolExecutor(max_workers=7) as ex:
         return dict(ex.map(one, MACRO.items()))
 
 
@@ -614,29 +793,35 @@ def currency_macro(m):
     dxy = clip(g("DXY", "chg5") / 1.0)
     yld = clip(g("US10Y", "bp5") / 15.0)
     risk = 0.5 * clip(g("SPX", "chg5") / 2.0) + 0.5 * clip(-g("VIX", "chg5") / 20.0)
-    oil, cu = clip(g("OIL", "chg5") / 6.0), clip(g("COPPER", "chg5") / 4.0)
+    oil, cu, ag = clip(g("OIL", "chg5") / 6.0), clip(g("COPPER", "chg5") / 4.0), clip(g("SILVER", "chg5") / 5.0)
     cs = {
-        "USD": 0.5 * dxy + 0.3 * yld - 0.2 * risk,
-        "EUR": -0.3 * dxy + 0.1 * risk,
-        "GBP": -0.3 * dxy + 0.15 * risk,
-        "JPY": -0.5 * yld - 0.4 * risk,
-        "CHF": -0.5 * risk - 0.2 * dxy,
-        "AUD": 0.5 * risk + 0.3 * cu - 0.2 * dxy,
-        "NZD": 0.5 * risk + 0.2 * cu - 0.2 * dxy,
-        "CAD": 0.3 * risk + 0.4 * oil - 0.2 * dxy,
-        "XAU": -0.45 * dxy - 0.35 * yld - 0.2 * risk,
+        "USD": 0.50 * dxy + 0.30 * yld - 0.20 * risk,
+        "EUR": -0.30 * dxy + 0.10 * risk,
+        "GBP": -0.30 * dxy + 0.15 * risk,
+        "JPY": -0.50 * yld - 0.40 * risk,
+        "CHF": -0.50 * risk - 0.20 * dxy,
+        "AUD": 0.50 * risk + 0.30 * cu - 0.20 * dxy,
+        "NZD": 0.50 * risk + 0.20 * cu - 0.20 * dxy,
+        "CAD": 0.30 * risk + 0.40 * oil - 0.20 * dxy,
+        "XAU": -0.40 * dxy - 0.30 * yld - 0.15 * risk + 0.15 * ag,
     }
     return {k: clip(v) for k, v in cs.items()}, {"dxy": dxy, "yld": yld, "risk": risk}
 
 
-# =============================================================================== fundamentals: news
+# =============================================================================== fundamentals: news (multi-source)
 FEEDS = {
     "FXStreet": "https://www.fxstreet.com/rss/news",
+    "ForexLive": "https://www.forexlive.com/feed/",
+    "Investing.com": "https://www.investing.com/rss/news_1.rss",
+    "Kitco Gold": "https://www.kitco.com/rss/KitcoNews.xml",
     "Yahoo Gold": "https://feeds.finance.yahoo.com/rss/2.0/headline?s=GC=F&region=US&lang=en-US",
     "Yahoo FX": "https://feeds.finance.yahoo.com/rss/2.0/headline?s=EURUSD=X&region=US&lang=en-US",
     "CNBC Economy": "https://www.cnbc.com/id/20910258/device/rss/rss.html",
     "MarketWatch": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
     "Federal Reserve": "https://www.federalreserve.gov/feeds/press_all.xml",
+    "ECB": "https://www.ecb.europa.eu/rss/press.html",
+    "Bank of England": "https://www.bankofengland.co.uk/rss/news",
+    "RBA": "https://www.rba.gov.au/rss/rss-cb-media-releases.xml",
 }
 _F = re.IGNORECASE
 TAGS = {
@@ -648,7 +833,7 @@ TAGS = {
     "AUD": re.compile(r"\b(rba|aussie|australia|australian|aud)\b", _F),
     "NZD": re.compile(r"\b(rbnz|kiwi|new zealand|nzd)\b", _F),
     "CAD": re.compile(r"\b(boc|loonie|canada|canadian|cad|bank of canada)\b", _F),
-    "XAU": re.compile(r"\b(gold|bullion|xau|xauusd)\b", _F),
+    "XAU": re.compile(r"\b(gold|bullion|xau|xauusd|comex|lbma|wgc|world gold council|etf)\b", _F),
 }
 PX_UP = re.compile(r"\b(surges?|soars?|rall(?:y|ies)|jumps?|climbs?|gains?|rises?|rising|rebounds?|higher|record high|boost|bid)\b", _F)
 PX_DN = re.compile(r"\b(falls?|falling|slumps?|drops?|plunges?|declines?|slides?|tumbles?|lower|sinks?|retreats?|losses|pressure)\b", _F)
@@ -658,13 +843,13 @@ POL_DN = re.compile(r"\b(cuts?|dovish|easing|weaker|misses|missed|slowdown|reces
 
 def _pull(name, url):
     try:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=8)
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=6)
         r.raise_for_status()
         feed = feedparser.parse(r.content)
     except Exception as exc:
         return name, [], f"{name}: {type(exc).__name__}"
     out = []
-    for e in feed.entries[:40]:
+    for e in feed.entries[:35]:
         ts = None
         for k in ("published_parsed", "updated_parsed"):
             if getattr(e, k, None):
@@ -678,7 +863,7 @@ def _pull(name, url):
 
 
 def get_news():
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=8) as ex:
         res = list(ex.map(lambda kv: _pull(*kv), FEEDS.items()))
     now, seen, items, errs = utcnow(), set(), [], []
     for _, its, err in res:
@@ -718,7 +903,7 @@ def score_news(items):
 # =============================================================================== fundamentals: calendar
 def get_calendar():
     try:
-        r = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers={"User-Agent": UA}, timeout=10)
+        r = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers={"User-Agent": UA}, timeout=8)
         r.raise_for_status()
         data = r.json()
     except Exception as exc:
@@ -781,10 +966,184 @@ def event_risk(cal, ccys, now, before, after):
     return out
 
 
+
+# =============================================================================== FRED macro, CFTC COT & Gold ETFs
+FRED_SERIES = {
+    "DFF": ("Fed Funds Rate (%)", "level"),
+    "DFII10": ("US 10Y Real Yield / TIPS (%)", "level"),
+    "CPIAUCSL": ("US CPI YoY (%)", "yoy"),
+    "PCEPILFE": ("US Core PCE YoY (%)", "yoy"),
+    "PAYEMS": ("US Nonfarm Payrolls Δ (K)", "diff"),
+}
+
+
+def get_fred_macro():
+    """Fetch key US macro indicators from public FRED CSV endpoints (no API key required)."""
+    def _one(item):
+        sid, (label, mode) = item
+        try:
+            url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=6)
+            r.raise_for_status()
+            lines = [ln.split(",") for ln in r.text.strip().splitlines()[1:] if "," in ln]
+            vals = [(dt, float(v)) for dt, v in lines if v not in ("", ".")]
+            if not vals:
+                return sid, None
+            dt_last, last_v = vals[-1]
+            if mode == "yoy" and len(vals) >= 13:
+                prev_yr = vals[-13][1]
+                val = ((last_v / prev_yr) - 1.0) * 100.0 if prev_yr else last_v
+                prev_v = ((vals[-2][1] / vals[-14][1]) - 1.0) * 100.0 if len(vals) >= 14 and vals[-14][1] else val
+            elif mode == "diff" and len(vals) >= 2:
+                val = last_v - vals[-2][1]
+                prev_v = vals[-2][1] - vals[-3][1] if len(vals) >= 3 else val
+            else:
+                val = last_v
+                prev_v = vals[-2][1] if len(vals) >= 2 else val
+            return sid, {"label": label, "value": round(val, 2), "prev": round(prev_v, 2), "date": dt_last}
+        except Exception:
+            return sid, None
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        return dict(ex.map(_one, FRED_SERIES.items()))
+
+
+COT_FX_CODES = {
+    "EUR": "099741",
+    "GBP": "096742",
+    "JPY": "097741",
+    "CHF": "092741",
+    "AUD": "232741",
+    "NZD": "112741",
+    "CAD": "090741",
+}
+
+
+def get_cot_data():
+    """Fetch public CFTC Commitment of Traders (COT) positioning for Gold (Disaggregated) and FX (Legacy)."""
+    rows = []
+    # Gold COMEX Disaggregated Futures (Managed Money vs Producer/Commercial)
+    try:
+        r = requests.get(
+            "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
+            "?$where=cftc_contract_market_code='088691'&$order=report_date_as_yyyy_mm_dd DESC&$limit=2",
+            headers={"User-Agent": UA}, timeout=7,
+        )
+        if r.status_code == 200 and r.json():
+            d = r.json()
+            cur = d[0]
+            mm_net = float(cur.get("m_money_positions_long_all", 0)) - float(cur.get("m_money_positions_short_all", 0))
+            comm_net = float(cur.get("prod_merc_positions_long", 0)) - float(cur.get("prod_merc_positions_short", 0))
+            wow = 0.0
+            if len(d) > 1:
+                prev_mm = float(d[1].get("m_money_positions_long_all", 0)) - float(d[1].get("m_money_positions_short_all", 0))
+                wow = mm_net - prev_mm
+            rows.append({
+                "Asset": "XAU (COMEX Gold)",
+                "Spec / MM Net": int(mm_net),
+                "WoW Δ": int(wow),
+                "Commercial Net": int(comm_net),
+                "Report Date": str(cur.get("report_date_as_yyyy_mm_dd", ""))[:10],
+            })
+    except Exception:
+        pass
+
+    # FX Legacy Futures
+    def _one_fx(item):
+        ccy, code = item
+        try:
+            r = requests.get(
+                f"https://publicreporting.cftc.gov/resource/6dca-aqww.json"
+                f"?$where=cftc_contract_market_code='{code}'&$order=report_date_as_yyyy_mm_dd DESC&$limit=2",
+                headers={"User-Agent": UA}, timeout=7,
+            )
+            if r.status_code == 200 and r.json():
+                d = r.json()
+                cur = d[0]
+                nc_net = float(cur.get("noncomm_positions_long_all", 0)) - float(cur.get("noncomm_positions_short_all", 0))
+                comm_net = float(cur.get("comm_positions_long_all", 0)) - float(cur.get("comm_positions_short_all", 0))
+                wow = 0.0
+                if len(d) > 1:
+                    prev_nc = float(d[1].get("noncomm_positions_long_all", 0)) - float(d[1].get("noncomm_positions_short_all", 0))
+                    wow = nc_net - prev_nc
+                return {
+                    "Asset": f"{ccy} (CME)",
+                    "Spec / MM Net": int(nc_net),
+                    "WoW Δ": int(wow),
+                    "Commercial Net": int(comm_net),
+                    "Report Date": str(cur.get("report_date_as_yyyy_mm_dd", ""))[:10],
+                }
+        except Exception:
+            pass
+        return None
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for res in ex.map(_one_fx, COT_FX_CODES.items()):
+            if res:
+                rows.append(res)
+    return rows
+
+
+def get_etf_flows():
+    """Gold ETF institutional flow proxies (GLD, IAU) via price & relative volume."""
+    out = {}
+    for tk in ("GLD", "IAU"):
+        d = fetch(tk, "1d", "3mo", ttl=300)
+        if len(d) >= 25:
+            c = d["Close"].astype(float)
+            v = d["Volume"].astype(float)
+            v_avg = float(v.tail(20).mean() or 1.0)
+            out[tk] = {
+                "last": round(float(c.iloc[-1]), 2),
+                "chg1_pct": round((float(c.iloc[-1]) / float(c.iloc[-2]) - 1.0) * 100.0, 2),
+                "chg5_pct": round((float(c.iloc[-1]) / float(c.iloc[-6]) - 1.0) * 100.0, 2),
+                "rvol": round(float(v.iloc[-1]) / v_avg, 2),
+            }
+    return out
+
+
+def classify_calendar_groq(cal, api_key, now):
+    """Use fast Groq openai/gpt-oss-20b to classify high-impact economic surprises."""
+    if cal is None or cal.empty or not api_key:
+        return None
+    rel = cal[(cal["impact"] == "High") & (cal["time"] >= now - timedelta(hours=24)) & (cal["time"] <= now + timedelta(hours=24))].head(15)
+    if rel.empty:
+        return None
+    rows = [
+        {"ccy": r.ccy, "event": r.event, "forecast": r.forecast, "previous": r.previous, "actual": r.actual}
+        for r in rel.itertuples()
+    ]
+    digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:16]
+
+    def _run():
+        sys_p = (
+            "You are a fast FX macro calendar classifier. Analyze the provided high-impact economic events. "
+            "Return ONLY valid JSON with key 'events': a list of objects with keys 'ccy', 'event', 'bias' "
+            "('HAWKISH', 'DOVISH', 'PENDING', or 'NEUTRAL'), and 'note' (concise <=12 words)."
+        )
+        try:
+            raw, used_m = groq_chat(api_key, sys_p, json.dumps(rows), model=GROQ_MODEL_FAST, temperature=0.1, max_tokens=600, json_mode=True)
+            data = json.loads(raw)
+            return {"events": data.get("events", []), "model": used_m}
+        except Exception:
+            return None
+
+    return cached(("groq_cal", digest), 600, _run)
+
+
 def get_context(groq_key="", use_groq_news=True):
-    macro = cached(("macro",), 120, get_macro)
+    macro = cached(("macro",), 90, get_macro)
+    fred = cached(("fred",), 3600, get_fred_macro)
+    cot = cached(("cot",), 3600, get_cot_data)
+    etf_flows = cached(("etf_flows",), 300, get_etf_flows)
     cs, parts = currency_macro(macro)
-    items, news_err = cached(("news",), 300, get_news)
+    # Incorporate FRED 10Y Real Yield (DFII10) into Gold & USD macro tilt if available
+    if fred and fred.get("DFII10"):
+        ry = fred["DFII10"]
+        ry_delta = clip((ry["value"] - ry["prev"]) / 0.25)
+        cs["XAU"] = clip(cs["XAU"] - 0.15 * ry_delta)
+        cs["USD"] = clip(cs["USD"] + 0.10 * ry_delta)
+    items, news_err = cached(("news",), 240, get_news)
     nscore, ncount, tagged = score_news(items)
     groq_notes, groq_err, news_mode = {}, None, "Keyword lexicon"
     if use_groq_news and groq_key:
@@ -792,18 +1151,20 @@ def get_context(groq_key="", use_groq_news=True):
         if g and g["scores"] is not None:
             nscore = g["scores"]
             groq_notes = g["notes"]
-            news_mode = f"Groq ({GROQ_MODEL_FAST})"
+            news_mode = f"Groq ({g['model'] or GROQ_MODEL_FAST})"
         elif g and g["err"]:
             groq_err = g["err"]
     cached(("newsdb",), 300, lambda: persist_news(tagged))
-    cal, cal_err = cached(("cal",), 600, get_calendar)
+    cal, cal_err = cached(("cal",), 480, get_calendar)
     now = utcnow()
-    return dict(macro=macro, cs=cs, macro_parts=parts, news=nscore, ncount=ncount, tagged=tagged, news_err=news_err,
+    groq_cal = classify_calendar_groq(cal, groq_key, now) if (use_groq_news and groq_key) else None
+    return dict(macro=macro, fred=fred, cot=cot, etf_flows=etf_flows, cs=cs, macro_parts=parts,
+                news=nscore, ncount=ncount, tagged=tagged, news_err=news_err,
                 groq_notes=groq_notes, groq_err=groq_err, news_mode=news_mode,
-                cal=cal, cal_err=cal_err, cal_sc=calendar_scores(cal, now), now=now)
+                cal=cal, cal_err=cal_err, cal_sc=calendar_scores(cal, now), groq_cal=groq_cal, now=now)
 
 
-# =============================================================================== machine learning
+# =============================================================================== machine learning (trained model)
 def daily_score_series(daily):
     if daily is None or len(daily) < 60:
         return None
@@ -969,7 +1330,7 @@ def ml_predict(model, d, dsc, tf, rr):
             "validated": model["metrics"]["validated"], "trained": model["trained"]}
 
 
-# =============================================================================== signal engine
+# =============================================================================== signal engine (3-pillar)
 def build_trade(side, price, atr_v, mult, sup, res, rr, structure=True):
     risk = atr_v * mult
     anchor = sup if side == 1 else res
@@ -986,9 +1347,9 @@ def analyse(sym, ctx, cfg):
     spec = INSTR[sym]
     tk = pick_ticker(sym)
     if tk is None:
-        return {"sym": sym, "error": "No hourly data returned (market closed or rate-limited)."}
-    h = fetch(tk, "1h", "60d", ttl=90)
-    frames = {"15m": fetch(tk, "15m", "5d", ttl=45), "1h": h, "4h": to_4h(h), "1D": fetch(tk, "1d", "2y", ttl=300)}
+        return {"sym": sym, "error": "No hourly data returned by Yahoo Finance (market closed or rate-limited)."}
+    h = fetch(tk, "1h", "60d", ttl=60)
+    frames = {"15m": fetch(tk, "15m", "5d", ttl=20), "1h": h, "4h": to_4h(h), "1D": fetch(tk, "1d", "2y", ttl=300)}
     persist(tk, "15m", frames["15m"])
     persist(tk, "1h", h)
     persist(tk, "1d", frames["1D"])
@@ -1006,37 +1367,44 @@ def analyse(sym, ctx, cfg):
     if trade_tf not in ind:
         return {"sym": sym, "error": f"Not enough {trade_tf} data to analyse."}
 
-    lp = live_price(tk)
-    if lp:
-        price, ts = lp
+    mt5_sym = sym + cfg.get("meta_suffix", "")
+    bp = get_broker_price(mt5_sym, cfg.get("meta_token", ""), cfg.get("meta_acct", ""), cfg.get("meta_region", "singapore"))
+    if bp:
+        price, ts, price_src = bp["mid"], bp["ts"], f"MT5 Live (Spread {bp['spread']:.5g})"
     else:
-        price = float(frames["15m"]["Close"].iloc[-1]) if not frames["15m"].empty else float(h["Close"].iloc[-1])
-        ts = h.index[-1].to_pydatetime()
+        lp = live_price(tk, sym)
+        if lp:
+            price, ts, price_src = lp
+        else:
+            price = float(frames["15m"]["Close"].iloc[-1]) if not frames["15m"].empty else float(h["Close"].iloc[-1])
+            ts = h.index[-1].to_pydatetime()
+            price_src = f"Yahoo Candle ({tk})"
     off = cfg["offset"] if sym == "XAUUSD" else 0.0
     price += off
-    age = (utcnow() - ts).total_seconds() / 60
+    age = max(0.0, (utcnow() - ts).total_seconds() / 60)
 
-    # Order flow & VIX
-    of = compute_order_flow(frames[trade_tf], tk, window=20)
-    vix = ctx["macro"].get("VIX")
-    vix_regime = vix_regime_label(vix)
-
-    # Technical verdict (blended with order-flow pressure)
+    # Pillar 1: Technical Verdict
     w = {tf: tfw[tf] for tf in tech if tfw.get(tf, 0) > 0}
     wsum = sum(w.values()) or 1.0
-    tech_base = sum(tech[tf]["score"] * wt for tf, wt in w.items()) / wsum
-    tech_total = 0.85 * tech_base + 0.15 * (of["flow_score"] * 100.0)
+    tech_total = sum(tech[tf]["score"] * wt for tf, wt in w.items()) / wsum
 
-    # Fundamental verdict
+    # Pillar 2: Institutional & Order Flow Verdict
+    inst = compute_order_flow(sym, ind[trade_tf][0], trade_tf, price - off)
+    inst_total = inst["score"]
+
+    # Pillar 3: Fundamental Verdict
     b, q = spec["base"], spec["quote"]
     if sym == "XAUUSD":
         m_, n_, c_, ccys = ctx["cs"]["XAU"], ctx["news"]["XAU"], -ctx["cal_sc"]["USD"], ["USD"]
     else:
         m_, n_, c_, ccys = ctx["cs"][b] - ctx["cs"][q], ctx["news"][b] - ctx["news"][q], ctx["cal_sc"][b] - ctx["cal_sc"][q], [b, q]
     m_, n_, c_ = clip(m_), clip(n_), clip(c_)
-    fund = 100 * clip(1.5 * (0.60 * m_ + 0.25 * n_ + 0.15 * c_))
+    fund = 100 * clip(1.5 * (0.55 * m_ + 0.30 * n_ + 0.15 * c_))
 
-    final = cfg["wt"] * tech_total + (1 - cfg["wt"]) * fund
+    # Combined 3-Pillar Score
+    wt, wi, wf = cfg["wt"], cfg["wi"], cfg["wf"]
+    w_norm = (wt + wi + wf) or 1.0
+    final = (wt * tech_total + wi * inst_total + wf * fund) / w_norm
     side = 1 if final >= cfg["thr"] else -1 if final <= -cfg["thr"] else 0
     ref = side or (1 if final >= 0 else -1)
 
@@ -1048,9 +1416,14 @@ def analyse(sym, ctx, cfg):
         except Exception:
             ml = None
 
+    # Strict High-Accuracy Trade Gates -> WAIT (NO TRADE) when any gate fails
     blocks = []
     if side and np.sign(tech_total) != side:
-        blocks.append("Fundamentals and technicals point in opposite directions")
+        blocks.append("Technicals oppose the combined direction")
+    if side and wf >= 0.15 and fund * side < -15:
+        blocks.append("Fundamentals strongly oppose technicals")
+    if side and cfg.get("inst_gate", True) and inst_total * side < -15:
+        blocks.append("Institutional order flow / CVD opposes this direction")
     if side and tech[trade_tf]["score"] * side < 0:
         blocks.append(f"Trade timeframe ({trade_tf}) is against the signal")
     htf = [tech[t]["score"] * side for t in ("4h", "1D") if t in tech]
@@ -1064,14 +1437,16 @@ def analyse(sym, ctx, cfg):
     if side and ml and ml["validated"] and cfg["ml_gate"]:
         ev = ml["evL"] if side == 1 else ml["evS"]
         if ev < cfg["ml_ev"]:
-            blocks.append(f"Validated model sees no positive expectancy for this side (expected {ev:+.2f}R)")
+            blocks.append(f"Validated model sees negative/low expectancy ({ev:+.2f}R)")
+
     final_side = 0 if blocks else side
     signal = "BUY" if final_side == 1 else "SELL" if final_side == -1 else "WAIT"
 
     agree = sum(1 for tf in tech if np.sign(tech[tf]["score"]) == ref and abs(tech[tf]["score"]) >= 15)
     conf = "—"
     if final_side:
-        conf = "High" if abs(final) >= 50 and agree >= 3 else "Medium" if abs(final) >= 35 and agree >= 2 else "Low"
+        inst_ok = inst_total * final_side >= 10
+        conf = "High" if abs(final) >= 48 and agree >= 3 and inst_ok else "Medium" if abs(final) >= 32 and agree >= 2 else "Low"
         if ml and ml["validated"] and (ml["evL"] if final_side == 1 else ml["evS"]) >= 0.25 and conf == "Medium":
             conf = "High"
 
@@ -1095,16 +1470,32 @@ def analyse(sym, ctx, cfg):
     for tf in tech:
         line = f"{tf}: {tech[tf]['trend']} (score {tech[tf]['score']:+.0f}, RSI {tech[tf]['rsi']:.0f}, ADX {tech[tf]['adx']:.0f})"
         (pro if np.sign(tech[tf]["score"]) == ref else con).append(line)
-    (pro if np.sign(of["flow_score"]) == ref else con).append(
-        f"Order Flow ({trade_tf}): {of['buy_pct']:.0f}% Buyers vs {of['sell_pct']:.0f}% Sellers"
-    )
+    if abs(inst_total) >= 5:
+        (pro if np.sign(inst_total) == ref else con).append(
+            f"Order Flow ({inst['fut_ticker'] or 'Spot'}): {inst_total:+.0f} (CVD {inst['cvd_bias']:+.2f}, VWAP z {inst['vwap_z']:+.2f})"
+        )
     for lbl, val in (("Intermarket/macro", m_), ("News sentiment", n_), ("Calendar surprises", c_)):
         if abs(val) >= 0.05:
             (pro if np.sign(val) == ref else con).append(f"{lbl}: {val:+.2f}")
-    return dict(sym=sym, tk=tk, price=price, ts=ts, age=age, tech=tech, tech_total=tech_total, fund=fund, parts=(m_, n_, c_),
-                final=final, signal=signal, raw_side=side, conf=conf, agree=agree, ntf=len(tech), blocks=blocks, trade=trade,
-                lots=lots, risk_usd=risk_usd, sup=sup, res=res, atr=atr_v, pro=pro, con=con, ind=ind, trade_tf=trade_tf,
-                off=off, ml=ml, order_flow=of, vix_regime=vix_regime)
+
+    checks = [
+        {"Gate": "Live Feed Freshness", "Status": "PASS" if age <= 30 else "BLOCK", "Detail": f"{age:.1f} min old ({price_src})"},
+        {"Gate": "Candle Depth", "Status": "PASS" if len(d_tr) >= 120 else "WARN", "Detail": f"{len(d_tr)} bars on {trade_tf}"},
+        {"Gate": "Futures Order-Flow Vol", "Status": "PASS" if inst.get("has_real_vol") else "WARN",
+         "Detail": f"{inst['fut_ticker']} real volume" if inst.get("has_real_vol") else "Spot price-action proxy (no L2/vol feed)"},
+        {"Gate": "Economic Calendar", "Status": "PASS" if not ctx.get("cal_err") else "WARN",
+         "Detail": "Live FF JSON" if not ctx.get("cal_err") else ctx["cal_err"]},
+        {"Gate": "Event-Risk Blackout", "Status": "BLOCK" if risk_ev else "PASS",
+         "Detail": "; ".join(risk_ev) if risk_ev else f"Clear (-{cfg['after']}m / +{cfg['before']}m)"},
+        {"Gate": "Pillar & HTF Alignment", "Status": "PASS" if (final_side and not blocks) else ("BLOCK" if blocks else "WAIT"),
+         "Detail": "; ".join(blocks) if blocks else (f"Aligned ({agree}/{len(tech)} TFs)" if final_side else f"Score {final:+.0f} inside ±{cfg['thr']}")},
+    ]
+
+    return dict(sym=sym, tk=tk, price=price, ts=ts, age=age, price_src=price_src, tech=tech, tech_total=tech_total,
+                inst=inst, inst_total=inst_total, fund=fund, parts=(m_, n_, c_), final=final, signal=signal,
+                raw_side=side, conf=conf, agree=agree, ntf=len(tech), blocks=blocks, checks=checks, trade=trade, lots=lots,
+                risk_usd=risk_usd, sup=sup, res=res, atr=atr_v, pro=pro, con=con, ind=ind, trade_tf=trade_tf,
+                off=off, ml=ml)
 
 
 # =============================================================================== signal journal
@@ -1116,9 +1507,7 @@ def log_signal(a, cfg):
     with db() as c:
         if c.execute("SELECT 1 FROM signals WHERE symbol=? AND style=? AND status='OPEN'", (a["sym"], cfg["style"])).fetchone():
             return
-        ml_p = None
-        if a.get("ml"):
-            ml_p = a["ml"]["pL"] if tr["side"] == 1 else a["ml"]["pS"]
+        ml_p = (a["ml"]["pL"] if tr["side"] == 1 else a["ml"]["pS"]) if a.get("ml") else None
         c.execute("INSERT INTO signals(created,symbol,ticker,style,tf,side,entry,sl,tp1,tp2,tp3,rr,score,tech,fund,ml_p,conf,off,"
                   "status,expiry) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (now, a["sym"], a["tk"], cfg["style"], a["trade_tf"], tr["side"], tr["entry"], tr["sl"], *tr["tps"], tr["rr"],
@@ -1162,7 +1551,7 @@ def journal_df():
     return j
 
 
-# =============================================================================== backtest
+# =============================================================================== backtest & currency strength
 def backtest(d, score, thr, mult, rr, max_hold=40):
     hi, lo, cl, at, sc = d["High"].values, d["Low"].values, d["Close"].values, d["atr"].values, score.values
     n, i, res = len(d), 60, []
@@ -1202,7 +1591,6 @@ def r_stats(res):
             "dd": float((np.maximum.accumulate(eq) - eq).max()), "eq": eq}
 
 
-# =============================================================================== currency strength
 def get_strength():
     tick = [p + "=X" for p in ALL_PAIRS]
     try:
@@ -1239,15 +1627,16 @@ def dist_label(sym, dist):
 
 
 def badge(sig):
-    col = {"BUY": "#16a34a", "SELL": "#dc2626"}.get(sig, "#6b7280")
-    return f"<span style='background:{col};color:#fff;padding:4px 16px;border-radius:6px;font-weight:700;font-size:1.4rem'>{sig}</span>"
+    col = {"BUY": "#16a34a", "SELL": "#dc2626"}.get(sig, "#4b5563")
+    label = "WAIT / NO TRADE" if sig == "WAIT" else sig
+    return f"<span style='background:{col};color:#fff;padding:4px 14px;border-radius:6px;font-weight:700;font-size:1.25rem'>{label}</span>"
 
 
 def tzfmt(dt, tzname):
     if dt is None:
         return "–"
     z = ZoneInfo(tzname) if (ZoneInfo and tzname != "UTC") else timezone.utc
-    return dt.astimezone(z).strftime("%a %d %b %H:%M")
+    return dt.astimezone(z).strftime("%a %d %b %H:%M:%S")
 
 
 def ts_fmt(ts, tzname):
@@ -1259,6 +1648,9 @@ def make_chart(sym, d, tf, a):
     fig = go.Figure(go.Candlestick(x=x.index, open=x["Open"], high=x["High"], low=x["Low"], close=x["Close"], name=sym))
     for col, color in (("ema20", "#f5a623"), ("ema50", "#4a90e2"), ("ema200", "#bd10e0")):
         fig.add_trace(go.Scatter(x=x.index, y=x[col], name=col.upper(), line=dict(width=1.2, color=color)))
+    vwap_v = a.get("inst", {}).get("vwap")
+    if vwap_v:
+        fig.add_hline(y=vwap_v, line_dash="dot", line_color="#38bdf8", annotation_text="Inst. VWAP")
     tr = a.get("trade")
     if tr:
         fig.add_hline(y=tr["entry"] - a["off"], line_dash="dot", line_color="#e5e7eb", annotation_text="Entry")
@@ -1266,33 +1658,17 @@ def make_chart(sym, d, tf, a):
         for i, tp in enumerate(tr["tps"], 1):
             fig.add_hline(y=tp - a["off"], line_dash="dash", line_color="#22c55e", annotation_text=f"TP{i}")
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])] if tf != "1D" else [])
-    fig.update_layout(height=480, xaxis_rangeslider_visible=False, template="plotly_dark",
-                      margin=dict(l=10, r=10, t=30, b=10), title=f"{sym} · {tf} (SL/TP Levels)", legend=dict(orientation="h"))
-    return fig
-
-
-def make_flow_chart(of, sym, tf):
-    fig = go.Figure()
-    ds = of["delta_series"]
-    colors = ["#16a34a" if v >= 0 else "#dc2626" for v in ds.values]
-    fig.add_trace(go.Bar(x=ds.index, y=ds.values, name="Net Delta", marker_color=colors))
-    fig.add_trace(go.Scatter(x=of["cvd"].index, y=of["cvd"].values, name="Cumulative Delta (CVD)",
-                             line=dict(color="#38bdf8", width=2), yaxis="y2"))
-    fig.update_layout(
-        height=240, template="plotly_dark", margin=dict(l=10, r=10, t=30, b=10),
-        title=f"{sym} ({tf}) Buyer vs Seller Volume Delta & CVD",
-        yaxis=dict(title="Bar Delta"), yaxis2=dict(title="CVD", overlaying="y", side="right"),
-        legend=dict(orientation="h"),
-    )
+    fig.update_layout(height=520, xaxis_rangeslider_visible=False, template="plotly_dark",
+                      margin=dict(l=10, r=10, t=30, b=10), title=f"{sym} · {tf} (with Institutional VWAP & Levels)", legend=dict(orientation="h"))
     return fig
 
 
 def ml_panel(a, cfg):
     ml = a.get("ml")
     if not ml:
-        st.info("No trained model for this instrument / timeframe / stop / RR yet. Open **Model & Training** and train it.")
+        st.info("No trained ML model for this instrument/TF/SL/RR yet. Train one in **Model & Training**; until then, the 3-pillar rules engine governs.")
         return
-    tag = "✅ validated out-of-sample" if ml["validated"] else "⚠️ NOT validated (shown for information only)"
+    tag = "✅ validated out-of-sample" if ml["validated"] else "⚠️ NOT validated (advisory only)"
     c = st.columns(4)
     c[0].metric("Model P(long hits TP)", f"{ml['pL']:.0%}", f"{ml['evL']:+.2f}R expected", delta_color="off")
     c[1].metric("Model P(short hits TP)", f"{ml['pS']:.0%}", f"{ml['evS']:+.2f}R expected", delta_color="off")
@@ -1302,6 +1678,71 @@ def ml_panel(a, cfg):
 
 
 # =============================================================================== views
+
+def _event_prediction_hint(event_name, ccy, groq_cal_map):
+    if event_name in groq_cal_map:
+        g = groq_cal_map[event_name]
+        return f"{g.get('bias', 'PENDING')}: {g.get('note', '')}"
+    pol = polarity(event_name)
+    if pol > 0:
+        return f"Above forecast -> Bullish {ccy}" + (" / Bearish XAU" if ccy == "USD" else "")
+    if pol < 0:
+        return f"Above forecast -> Bearish {ccy}" + (" / Bullish XAU" if ccy == "USD" else "")
+    return "High volatility / watch central-bank tone"
+
+
+def render_news_bar(ctx, tzname):
+    """Top High-Impact News, Market Prediction & Live Macro Authenticity Bar."""
+    m = ctx.get("macro") or {}
+    fred = ctx.get("fred") or {}
+    dxy_v = f"{m['DXY']['last']:.2f} ({m['DXY']['chg1']:+.2f}%)" if m.get("DXY") else "n/a"
+    us10_v = f"{m['US10Y']['last']:.2f}% ({m['US10Y']['bp1']:+.1f}bp)" if m.get("US10Y") else "n/a"
+    ry_v = f"{fred['DFII10']['value']:.2f}%" if fred.get("DFII10") else "n/a"
+    vix_v = f"{m['VIX']['last']:.1f}" if m.get("VIX") else "n/a"
+
+    cal = ctx.get("cal", pd.DataFrame())
+    now = ctx["now"]
+    groq_cal_map = {}
+    if ctx.get("groq_cal") and ctx["groq_cal"].get("events"):
+        for ev in ctx["groq_cal"]["events"]:
+            groq_cal_map[ev.get("event", "")] = ev
+
+    with st.container(border=True):
+        h1, h2, h3, h4, h5 = st.columns(5)
+        h1.metric("DXY (Dollar)", dxy_v)
+        h2.metric("US 10Y Yield", us10_v)
+        h3.metric("10Y Real Yield (TIPS)", ry_v)
+        h4.metric("VIX", vix_v)
+        h5.metric("News Engine", ctx["news_mode"])
+
+        if not cal.empty:
+            hi = cal[(cal["impact"] == "High") & (cal["time"] >= now - timedelta(minutes=30))].sort_values("time").head(4)
+            if not hi.empty:
+                st.markdown("**High-Impact News & Market Prediction Bar**")
+                rows = []
+                for r in hi.itertuples():
+                    mins = int((r.time - now).total_seconds() / 60)
+                    when = f"in {mins // 60}h {mins % 60}m" if mins >= 60 else (f"in {mins}m" if mins >= 0 else f"{-mins}m ago")
+                    rows.append({
+                        "Time": f"{tzfmt(r.time, tzname)} ({when})",
+                        "Ccy": r.ccy,
+                        "High-Impact Event": r.event,
+                        "Forecast": r.forecast or "–",
+                        "Previous": r.previous or "–",
+                        "Actual": r.actual or "Pending",
+                        "Market Prediction / Sensitivity": _event_prediction_hint(r.event, r.ccy, groq_cal_map),
+                    })
+                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+            else:
+                st.caption("No remaining High-Impact events in this week's Forex Factory window.")
+        elif ctx.get("cal_err"):
+            st.caption(f"Calendar feed notice: {ctx['cal_err']}")
+
+        if ctx.get("tagged"):
+            top3 = "  |  ".join(f"**{it['src']}**: {it['title']} ({it['tags']})" for it in ctx["tagged"][:3])
+            st.caption(f"📰 Latest Headlines: {top3}")
+
+
 def view_signal(sym, ctx, cfg, tzname):
     a = analyse(sym, ctx, cfg)
     if "error" in a:
@@ -1310,33 +1751,20 @@ def view_signal(sym, ctx, cfg, tzname):
     if cfg["log"] and a["trade"]:
         log_signal(a, cfg)
 
-    of = a["order_flow"]
-    c1, c2, c3, c4, c5, c6 = st.columns([1.1, 1, 1, 1, 1, 1])
+    c1, c2, c3, c4, c5, c6 = st.columns([1.3, 1, 0.9, 0.9, 0.9, 0.9])
     c1.markdown(f"**{sym}**<br>{badge(a['signal'])}", unsafe_allow_html=True)
-    c2.metric("Live price", fmt_price(sym, a["price"]), f"{a['tk']} · {a['age']:.0f}m old", delta_color="off")
-    c3.metric("Combined score", f"{a['final']:+.0f}", f"conf. {a['conf']}", delta_color="off")
+    c2.metric("Live price", fmt_price(sym, a["price"]), f"{a['age']:.1f}m · {a['price_src'][:14]}", delta_color="off")
+    c3.metric("Combined", f"{a['final']:+.0f}", f"conf. {a['conf']}", delta_color="off")
     c4.metric("Technical", f"{a['tech_total']:+.0f}", bias_label(a["tech_total"]), delta_color="off")
-    c5.metric("Fundamental", f"{a['fund']:+.0f}", bias_label(a["fund"]), delta_color="off")
-    c6.metric("VIX & Momentum", a["vix_regime"], f"Mom {of['momentum']:+.2f}", delta_color="off")
+    c5.metric("Order Flow", f"{a['inst_total']:+.0f}", bias_label(a["inst_total"]), delta_color="off")
+    c6.metric("Fundamental", f"{a['fund']:+.0f}", bias_label(a["fund"]), delta_color="off")
 
     if a["tk"] == "GC=F":
-        st.info("Spot Gold feeds were unavailable; using Gold Futures (GC=F). Set XAUUSD offset in the sidebar if needed.")
+        st.info("Spot XAUUSD was unavailable; using COMEX Gold Futures (GC=F). Adjust XAUUSD offset in the sidebar if needed.")
     if a["blocks"]:
-        st.warning("**No trade now:** " + " · ".join(a["blocks"]))
+        st.warning("**WAIT / NO TRADE:** " + " · ".join(a["blocks"]))
     elif a["raw_side"] == 0:
-        st.info(f"Score {a['final']:+.0f} is inside ±{cfg['thr']}: no edge, stay out (WAIT).")
-
-    # Order-Flow Buyer vs Seller Panel
-    st.markdown(f"#### Order Flow & Buyer / Seller Volume ({a['trade_tf']} · {of['source_type']})")
-    oc1, oc2, oc3, oc4 = st.columns(4)
-    oc1.metric("Buyers %", f"{of['buy_pct']:.1f}%", f"Vol {of['buy_vol']:,.1f}", delta_color="off")
-    oc2.metric("Sellers %", f"{of['sell_pct']:.1f}%", f"Vol {of['sell_vol']:,.1f}", delta_color="off")
-    oc3.metric("Net Volume Delta", f"{of['net_delta']:+,.1f}", "Buyers Leading" if of["net_delta"] >= 0 else "Sellers Leading", delta_color="off")
-    if of["ob_bid_pct"] is not None:
-        oc4.metric("Live Order Book Bids", f"{of['ob_bid_pct']:.1f}%", f"Asks {of['ob_ask_pct']:.1f}%", delta_color="off")
-    else:
-        oc4.metric("Trend (Trade TF)", a["tech"][a["trade_tf"]]["trend"], f"ADX {a['tech'][a['trade_tf']]['adx']:.0f}", delta_color="off")
-    st.progress(min(max(of["buy_pct"] / 100.0, 0.0), 1.0), text=f"Buyer Pressure {of['buy_pct']:.1f}%  |  Seller Pressure {of['sell_pct']:.1f}%")
+        st.info(f"**WAIT / NO TRADE:** Combined score {a['final']:+.0f} is inside ±{cfg['thr']} (insufficient edge).")
 
     tr = a["trade"]
     if tr:
@@ -1348,15 +1776,75 @@ def view_signal(sym, ctx, cfg, tzname):
         for col, i in ((t3, 0), (t4, 1), (t5, 2)):
             col.metric(f"TP{i + 1} ({tr['mults'][i]:g}R)", fmt_price(sym, tr["tps"][i]))
         lots_txt = f"{a['lots']:.2f} lots" if a["lots"] else "n/a"
-        st.write(f"Risk **${a['risk_usd']:,.2f}** ({cfg['risk_pct']}% of balance) → position size **{lots_txt}**. "
-                 f"Reward at TP2 = **${a['risk_usd'] * tr['rr']:,.2f}**. Close half at TP1 and move SL to break-even.")
+        st.write(f"Risk **${a['risk_usd']:,.2f}** ({cfg['risk_pct']}%) → **{lots_txt}** · Reward at TP2 = **${a['risk_usd'] * tr['rr']:,.2f}**.")
+
+        # MT5 Execution Panel (1-Click + Safe Auto-Execution)
+        if cfg.get("meta_token") and cfg.get("meta_acct") and a["lots"]:
+            mt5_sym = sym + cfg.get("meta_suffix", "")
+            positions = get_broker_positions(cfg["meta_token"], cfg["meta_acct"], cfg["meta_region"])
+            has_open = any(pos.get("symbol") == mt5_sym for pos in positions)
+            exec_key = f"{mt5_sym}_{a['trade_tf']}_{tr['side']}_{a['ts'].strftime('%Y%m%d%H%M')}"
+            executed_set = st.session_state.setdefault("mt5_executed", set())
+
+            ex1, ex2 = st.columns([1, 2])
+            if ex1.button(f"⚡ Execute {a['signal']} {mt5_sym} ({max(0.01, round(a['lots'], 2)):.2f} lots)",
+                          type="primary", key=f"exec_btn_{sym}"):
+                res = execute_mt5_trade(mt5_sym, tr["side"], a["lots"], tr["sl"], tr["tps"][1],
+                                        cfg["meta_token"], cfg["meta_acct"], cfg["meta_region"])
+                if res["ok"]:
+                    executed_set.add(exec_key)
+                    st.success(f"MT5 Order Executed: {a['signal']} {res['volume']:.2f} lots {mt5_sym} | SL {fmt_price(sym, tr['sl'])} | TP2 {fmt_price(sym, tr['tps'][1])}")
+                else:
+                    st.error(f"MT5 Execution Failed: {res['error']}")
+
+            if cfg.get("auto_trade"):
+                if has_open:
+                    ex2.info(f"Auto-Trade Guard: {mt5_sym} already has an open position on MT5.")
+                elif exec_key in executed_set:
+                    ex2.info("Auto-Trade Guard: Signal already executed for this bar.")
+                else:
+                    res = execute_mt5_trade(mt5_sym, tr["side"], a["lots"], tr["sl"], tr["tps"][1],
+                                            cfg["meta_token"], cfg["meta_acct"], cfg["meta_region"])
+                    if res["ok"]:
+                        executed_set.add(exec_key)
+                        ex2.success(f"🤖 Auto-Executed {a['signal']} {res['volume']:.2f} lots {mt5_sym} on MT5!")
+                    else:
+                        ex2.error(f"Auto-Execution Error: {res['error']}")
+
+    # Institutional Order-Flow Strip
+    inst = a["inst"]
+    oc = st.columns(5)
+    oc[0].metric("Futures Proxy", inst["fut_ticker"] or "Spot Only")
+    vol_lbl = f"RVOL {inst['vol_ratio']:.2f}x" if inst.get("vol_ratio") is not None else "Price Pressure (No Vol)"
+    oc[1].metric("CVD / Flow Bias", f"{inst['cvd_bias']:+.2f}", vol_lbl, delta_color="off")
+    oc[2].metric("VWAP Z-Score", f"{inst['vwap_z']:+.2f}")
+    oc[3].metric("Liquidity Sweep", inst["sweep"])
+    oc[4].metric("FVG Imbalance", inst["fvg_label"] + (f" · Basis {inst['basis']:+.2f}" if inst["basis"] is not None else ""))
+
+    with st.expander("🛡️ Mandatory Data Verification & Risk Control Audit", expanded=bool(a["blocks"])):
+        st.dataframe(pd.DataFrame(a["checks"]), hide_index=True, width="stretch")
+
+    if cfg.get("meta_token") and cfg.get("meta_acct"):
+        pos_list = get_broker_positions(cfg["meta_token"], cfg["meta_acct"], cfg["meta_region"])
+        if pos_list:
+            with st.expander(f"📊 Live MT5 Open Positions ({len(pos_list)})", expanded=True):
+                st.dataframe(pd.DataFrame([{
+                    "Symbol": p_.get("symbol"),
+                    "Type": p_.get("type"),
+                    "Volume": p_.get("volume"),
+                    "Open": p_.get("openPrice"),
+                    "SL": p_.get("stopLoss"),
+                    "TP": p_.get("takeProfit"),
+                    "Profit (USD)": p_.get("profit"),
+                } for p_ in pos_list]), hide_index=True, width="stretch")
+
     ml_panel(a, cfg)
 
-    with st.expander(f"🤖 AI Trade-Desk Briefing ({GROQ_MODEL_DEEP})", expanded=bool(cfg.get("groq_key"))):
+    with st.expander(f"🤖 Institutional AI Trade-Desk Briefing ({GROQ_MODEL_DEEP})", expanded=bool(cfg.get("groq_key"))):
         if not cfg.get("groq_key"):
-            st.info("Enter your `GROQ_API_KEY` in the sidebar to enable AI trade-desk briefings.")
+            st.info("Enter your `GROQ_API_KEY` in the sidebar to enable dual-model Groq AI briefings.")
         else:
-            if st.button(f"Generate AI Briefing for {sym}", key=f"brief_btn_{sym}"):
+            if st.button(f"Generate Institutional Briefing for {sym}", key=f"brief_btn_{sym}"):
                 with st.spinner(f"Querying {GROQ_MODEL_DEEP} via Groq..."):
                     try:
                         st.session_state[f"brief_{sym}"] = groq_signal_brief(a, ctx, cfg, cfg["groq_key"])
@@ -1365,16 +1853,9 @@ def view_signal(sym, ctx, cfg, tzname):
             if f"brief_{sym}" in st.session_state:
                 st.markdown(st.session_state[f"brief_{sym}"])
 
-    # Embedded Live OANDA Chart (thefreechart.com)
-    chart_url = FREECHART_GOLD_URL if sym == "XAUUSD" else f"https://thefreechart.com/chart?layout=l_b2bbd3ba-5da6-4d70-9243-d971b4167e88&symbol=OANDA:{sym}"
-    with st.expander(f"📺 Live OANDA Chart — {sym} (thefreechart.com)", expanded=(sym == "XAUUSD")):
-        components.iframe(chart_url, height=540, scrolling=True)
-        st.caption(f"Live chart source: [{chart_url}]({chart_url})")
-
     left, right = st.columns([1.15, 1])
     with left:
         st.plotly_chart(make_chart(sym, a["ind"][a["trade_tf"]][0], a["trade_tf"], a), width="stretch")
-        st.plotly_chart(make_flow_chart(of, sym, a["trade_tf"]), width="stretch")
     with right:
         st.markdown("**Multi-timeframe trend & bias**")
         st.dataframe(pd.DataFrame([{"TF": tf, "Trend": v["trend"], "Bias": v["bias"], "Score": round(v["score"]),
@@ -1382,10 +1863,11 @@ def view_signal(sym, ctx, cfg, tzname):
                                     "MACD": "+" if v["macdh"] > 0 else "−"} for tf, v in a["tech"].items()]),
                      hide_index=True, width="stretch")
         m_, n_, c_ = a["parts"]
-        st.markdown(f"**Fundamental drivers** (−1 … +1 · News: {ctx['news_mode']})")
+        st.markdown(f"**Fundamental drivers** (News engine: `{ctx['news_mode']}`)")
         st.dataframe(pd.DataFrame({"Driver": ["Intermarket / macro", "News sentiment", "Calendar surprise"],
                                    "Score": [round(m_, 2), round(n_, 2), round(c_, 2)]}), hide_index=True, width="stretch")
-        st.markdown("**Nearest levels** · " + f"support {fmt_price(sym, a['sup'])} · resistance {fmt_price(sym, a['res'])} · ATR({a['trade_tf']}) {fmt_price(sym, a['atr'])}")
+        st.markdown(f"**Key Levels:** Support {fmt_price(sym, a['sup'])} · Resistance {fmt_price(sym, a['res'])} · "
+                    f"VWAP {fmt_price(sym, inst['vwap'])} · ATR {fmt_price(sym, a['atr'])}")
         st.caption(f"Timeframe agreement: {a['agree']}/{a['ntf']}")
 
     p1, p2 = st.columns(2)
@@ -1399,12 +1881,12 @@ def view_signal(sym, ctx, cfg, tzname):
 
 def view_scanner(ctx, cfg):
     pick = st.multiselect("Instruments", list(INSTR), default=["XAUUSD"] + MAJORS, key="scan_pick")
-    if st.checkbox("Scan all 28 pairs + gold (slower)", key="scan_all"):
+    if st.checkbox("Scan all 28 pairs + gold", key="scan_all"):
         pick = list(INSTR)
     if not pick:
         st.info("Pick at least one instrument.")
         return
-    with st.spinner("Scanning..."):
+    with st.spinner("Scanning Technicals + Order Flow + Fundamentals..."):
         with ThreadPoolExecutor(max_workers=6) as ex:
             out = list(ex.map(lambda s: analyse(s, ctx, cfg), pick))
     rows = []
@@ -1414,15 +1896,24 @@ def view_scanner(ctx, cfg):
             continue
         if cfg["log"] and a["trade"]:
             log_signal(a, cfg)
-        tr, ml, of = a["trade"], a.get("ml"), a["order_flow"]
-        rows.append({"Symbol": a["sym"], "Signal": a["signal"], "Conf.": a["conf"], "Score": round(a["final"]),
-                     "Buyers %": f"{of['buy_pct']:.0f}%", "Sellers %": f"{of['sell_pct']:.0f}%",
-                     "Mom": round(of["momentum"], 2), "Tech": round(a["tech_total"]), "Fund": round(a["fund"]),
-                     "1h": a["tech"].get("1h", {}).get("trend", "–"), "4h": a["tech"].get("4h", {}).get("trend", "–"),
-                     "Model": ("✅ " if ml and ml["validated"] else "⚠️ ") + f"{max(ml['evL'], ml['evS']):+.2f}R {'L' if ml['evL'] >= ml['evS'] else 'S'}" if ml else "–",
-                     "Entry": fmt_price(a["sym"], tr["entry"]) if tr else fmt_price(a["sym"], a["price"]),
-                     "SL": fmt_price(a["sym"], tr["sl"]) if tr else "", "TP1": fmt_price(a["sym"], tr["tps"][0]) if tr else "",
-                     "TP2": fmt_price(a["sym"], tr["tps"][1]) if tr else "", "Note": "; ".join(a["blocks"])[:75]})
+        tr, ml = a["trade"], a.get("ml")
+        rows.append({
+            "Symbol": a["sym"],
+            "Signal": a["signal"],
+            "Conf.": a["conf"],
+            "Score": round(a["final"]),
+            "Tech": round(a["tech_total"]),
+            "OrderFlow": round(a["inst_total"]),
+            "Fund": round(a["fund"]),
+            "1h": a["tech"].get("1h", {}).get("trend", "–"),
+            "4h": a["tech"].get("4h", {}).get("trend", "–"),
+            "Model": ("✅ " if ml and ml["validated"] else "⚠️ ") + f"{max(ml['evL'], ml['evS']):+.2f}R" if ml else "–",
+            "Entry": fmt_price(a["sym"], tr["entry"]) if tr else fmt_price(a["sym"], a["price"]),
+            "SL": fmt_price(a["sym"], tr["sl"]) if tr else "–",
+            "TP1": fmt_price(a["sym"], tr["tps"][0]) if tr else "–",
+            "TP2": fmt_price(a["sym"], tr["tps"][1]) if tr else "–",
+            "Note": "; ".join(a["blocks"])[:80] if a["blocks"] else ("Ready" if tr else "Inside threshold (WAIT)"),
+        })
     df = pd.DataFrame(rows)
     color = lambda v: ("background-color:#14532d;color:white" if v == "BUY" else "background-color:#7f1d1d;color:white" if v == "SELL" else "")
     st.dataframe(df.style.map(color, subset=["Signal"]), hide_index=True, width="stretch")
@@ -1449,17 +1940,16 @@ def view_strength(ctx):
     pair = next((p for p in ALL_PAIRS if {p[:3], p[3:]} == {strong, weak}), None)
     if pair:
         act = "BUY" if pair[:3] == strong else "SELL"
-        st.success(f"Strongest **{strong}** vs weakest **{weak}** → candidate: **{act} {pair}**. "
-                   f"Select {pair} in the sidebar to see whether the full engine confirms it.")
+        st.success(f"Strongest **{strong}** vs weakest **{weak}** → candidate: **{act} {pair}**.")
 
 
 def view_fundamentals(ctx, cfg, tzname):
-    st.markdown(f"#### AI Macro & News Synthesis ({GROQ_MODEL_DEEP})")
+    st.markdown(f"#### AI Macro & Central-Bank Synthesis ({GROQ_MODEL_DEEP})")
     if not cfg.get("groq_key"):
-        st.info("Enter your `GROQ_API_KEY` in the sidebar to enable AI macro synthesis and LLM headline scoring.")
+        st.info("Enter your `GROQ_API_KEY` in the sidebar to enable dual-model Groq AI synthesis.")
     else:
-        if st.button("Generate Macro Digest", key="macro_digest_btn"):
-            with st.spinner(f"Analyzing macro & news with {GROQ_MODEL_DEEP}..."):
+        if st.button("Generate Macro & Central-Bank Digest", key="macro_digest_btn"):
+            with st.spinner(f"Synthesizing macro, gold & central banks with {GROQ_MODEL_DEEP}..."):
                 try:
                     st.session_state["macro_digest"] = groq_macro_digest(ctx, cfg["groq_key"])
                 except Exception as exc:
@@ -1470,22 +1960,51 @@ def view_fundamentals(ctx, cfg, tzname):
     if ctx.get("groq_err"):
         st.warning(ctx["groq_err"])
     if ctx.get("groq_notes"):
-        with st.expander(f"Groq Fast-Tier News Sentiment Notes ({ctx['news_mode']})", expanded=True):
+        with st.expander(f"Fast News Sentiment Notes ({ctx['news_mode']})", expanded=True):
             for ccy, note in ctx["groq_notes"].items():
                 st.write(f"**{ccy} ({ctx['news'][ccy]:+.2f}):** {note}")
 
-    st.markdown("#### Intermarket drivers (daily)")
+    st.markdown("#### Intermarket Drivers (Daily)")
     rows = [{"Market": k, "Last": round(v["last"], 3), "1d %": round(v["chg1"], 2), "5d %": round(v["chg5"], 2),
              "5d bp": round(v["bp5"], 1) if k == "US10Y" else None} for k, v in ctx["macro"].items() if v]
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     p = ctx["macro_parts"]
     st.write(f"Dollar impulse **{p['dxy']:+.2f}** · US-yield impulse **{p['yld']:+.2f}** · risk appetite **{p['risk']:+.2f}** (+1 = risk-on).")
+
     cols = st.columns(3)
     cols[0].dataframe(pd.DataFrame({"Currency/Metal": list(ctx["cs"]), "Macro tailwind": [round(v, 2) for v in ctx["cs"].values()]}), hide_index=True)
     cols[1].dataframe(pd.DataFrame({"Currency/Metal": list(ctx["news"]), f"News ({ctx['news_mode']})": [round(v, 2) for v in ctx["news"].values()],
                                     "Headlines": list(ctx["ncount"].values())}), hide_index=True)
     cols[2].dataframe(pd.DataFrame({"Currency": CCYS, "Calendar surprise": [round(ctx["cal_sc"][c], 2) for c in CCYS]}), hide_index=True)
-    st.markdown("#### Economic calendar - upcoming high/medium impact")
+
+    st.markdown("#### FRED US Macro & Real Yields (Fed Funds, TIPS, CPI, Core PCE, NFP)")
+    fred_rows = [v for v in (ctx.get("fred") or {}).values() if v]
+    if fred_rows:
+        st.dataframe(pd.DataFrame(fred_rows).rename(columns={"label": "Indicator", "value": "Latest", "prev": "Prior", "date": "As Of"}),
+                     hide_index=True, width="stretch")
+    else:
+        st.caption("FRED CSV feed temporarily unavailable.")
+
+    st.markdown("#### Institutional Positioning: CFTC COT & Gold ETF Flows (`GLD` / `IAU`)")
+    ic1, ic2 = st.columns([1.4, 1])
+    with ic1:
+        cot = ctx.get("cot") or []
+        if cot:
+            st.dataframe(pd.DataFrame(cot), hide_index=True, width="stretch")
+        else:
+            st.caption("CFTC COT public JSON temporarily unavailable.")
+    with ic2:
+        etf = ctx.get("etf_flows") or {}
+        if etf:
+            st.dataframe(pd.DataFrame([{"ETF": k, **v} for k, v in etf.items()]), hide_index=True, width="stretch")
+        else:
+            st.caption("ETF flow data unavailable.")
+
+    if ctx.get("groq_cal") and ctx["groq_cal"].get("events"):
+        with st.expander(f"⚡ High-Impact Calendar Classification ({ctx['groq_cal']['model']})", expanded=True):
+            st.dataframe(pd.DataFrame(ctx["groq_cal"]["events"]), hide_index=True, width="stretch")
+
+    st.markdown("#### Economic Calendar (High & Medium Impact)")
     cal = ctx["cal"]
     if ctx["cal_err"]:
         st.warning(ctx["cal_err"])
@@ -1494,11 +2013,18 @@ def view_fundamentals(ctx, cfg, tzname):
         st.dataframe(pd.DataFrame({"Time": [tzfmt(t, tzname) for t in up["time"]], "Ccy": up["ccy"], "Event": up["event"],
                                    "Impact": up["impact"], "Forecast": up["forecast"], "Previous": up["previous"], "Actual": up["actual"]}),
                      hide_index=True, width="stretch")
-    st.markdown("#### Tagged headlines (last 48h)")
+
+    st.markdown("#### Tagged Breaking Headlines (Last 48h)")
     for it in ctx["tagged"][:25]:
         st.markdown(f"[{it['title']}]({it['link']})  \n<small>{it['src']} · {tzfmt(it['ts'], tzname)} · {it['tags']}</small>", unsafe_allow_html=True)
-    if ctx["news_err"]:
-        st.caption("Feed problems: " + "; ".join(ctx["news_err"]))
+
+    st.markdown("#### Institutional, Gold Futures & Central-Bank Reference Hub")
+    ref_cols = st.columns(2)
+    for idx, (cat, links) in enumerate(REFERENCE_LINKS.items()):
+        with ref_cols[idx % 2]:
+            with st.expander(cat, expanded=(idx < 2)):
+                for name, url, desc in links:
+                    st.markdown(f"• **[{name}]({url})** — {desc}")
 
 
 def show_metrics(m):
@@ -1510,9 +2036,9 @@ def show_metrics(m):
     k[4].metric("Profit factor", "∞" if m["pf"] == float("inf") else f"{m['pf']:.2f}")
     k[5].metric("AUC", f"{m['auc']:.3f}")
     if m["validated"]:
-        st.success("**Validated:** lower confidence bound beats break-even, expectancy is positive, and AUC >= 0.52.")
+        st.success("**Validated:** out-of-sample win rate lower bound beats break-even with positive expectancy.")
     else:
-        st.warning("**Not validated:** shown for information only and has NO influence on signals.")
+        st.warning("**Not validated:** shown for information only; no influence on signals.")
     if m["calibration"]:
         st.dataframe(pd.DataFrame(m["calibration"]).rename(columns={"pred": "Predicted", "actual": "Actual", "n": "Samples"})
                      .style.format({"Predicted": "{:.1%}", "Actual": "{:.1%}"}), hide_index=True, width="stretch")
@@ -1522,7 +2048,7 @@ def show_metrics(m):
 
 def view_model(sym, cfg):
     tf = STYLES[cfg["style"]][0]
-    st.markdown(f"#### Model & training · {tf} · stop {cfg['mult']}×ATR · target 1:{cfg['rr']:g}")
+    st.markdown(f"#### Model & Training · {tf} · SL {cfg['mult']}×ATR · TP 1:{cfg['rr']:g}")
     sel = st.multiselect("Instruments to train", list(INSTR), default=[sym], key="train_pick")
     if st.button("Train / retrain selected", type="primary") and sel:
         bar = st.progress(0.0)
@@ -1531,11 +2057,10 @@ def view_model(sym, cfg):
             try:
                 tk = pick_ticker(s)
                 if tk is None:
-                    st.error(f"{s}: no data available.")
+                    st.error(f"{s}: no data from Yahoo Finance.")
                     continue
                 m = train_model(tk, tf, cfg["mult"], cfg["rr"], cfg["ml_ev"])
-                st.success(f"{s}: trained - {'VALIDATED' if m['validated'] else 'not validated'} "
-                           f"({m['trades']} OOS trades, avg {m['avg_r']:+.2f}R)")
+                st.success(f"{s}: {'VALIDATED' if m['validated'] else 'not validated'} ({m['trades']} OOS trades, avg {m['avg_r']:+.2f}R)")
             except Exception as exc:
                 st.error(f"{s}: {exc}")
         bar.progress(1.0)
@@ -1544,36 +2069,30 @@ def view_model(sym, cfg):
     if not model:
         st.info(f"No saved model for {sym} with these settings yet.")
     else:
-        st.markdown(f"**{sym}** · saved {datetime.fromtimestamp(model['trained'], timezone.utc):%d %b %Y %H:%M} UTC")
         show_metrics(model["metrics"])
-    with db() as c:
-        allm = c.execute("SELECT ticker,tf,mult,rr,trained,n,metrics FROM models ORDER BY trained DESC").fetchall()
-    if allm:
-        st.markdown("**All saved models**")
-        st.dataframe(pd.DataFrame([{"Ticker": t, "TF": f, "SL ×ATR": mu, "RR": r, "Trained (UTC)": f"{datetime.fromtimestamp(tr_, timezone.utc):%d %b %H:%M}",
-                                    "Bars": n, "OOS trades": json.loads(me)["trades"], "Avg R": round(json.loads(me)["avg_r"], 2),
-                                    "Validated": "✅" if json.loads(me)["validated"] else "⚠️"} for t, f, mu, r, tr_, n, me in allm]),
-                     hide_index=True, width="stretch")
+    s = db_stats()
+    span = f"{datetime.fromtimestamp(s['span'][0], timezone.utc):%d %b %Y} → {datetime.fromtimestamp(s['span'][1], timezone.utc):%d %b %Y}" if s["span"][0] else "empty"
+    st.caption(f"Database `{os.path.basename(DB_PATH)}`: {s['prices']:,} candles ({span}) · {s['signals']} signals · {s['models']} models · {s['news']:,} headlines.")
 
 
 def view_journal(tzname):
     resolve_signals()
     j = journal_df()
-    st.markdown("#### Signal journal - real forward track record")
+    st.markdown("#### Signal Journal — Forward Track Record")
     if j.empty:
-        st.info("No signals issued yet.")
+        st.info("No signals logged yet.")
         return
     closed = j[j["status"] != "OPEN"]
     st_ = r_stats(closed.sort_values("created")["r"].tolist())
     if st_:
         k = st.columns(5)
-        k[0].metric("Closed signals", st_["n"]); k[1].metric("Win rate", f"{st_['win']:.0%}")
+        k[0].metric("Closed", st_["n"]); k[1].metric("Win rate", f"{st_['win']:.0%}")
         k[2].metric("Avg R", f"{st_['exp']:+.2f}"); k[3].metric("Profit factor", "∞" if st_["pf"] == float("inf") else f"{st_['pf']:.2f}")
-        k[4].metric("Max drawdown", f"{st_['dd']:.1f} R")
+        k[4].metric("Max DD", f"{st_['dd']:.1f} R")
         st.line_chart(pd.DataFrame({"Cumulative R": st_["eq"]}))
     view = pd.DataFrame({"Time": [ts_fmt(t, tzname) for t in j["created"]], "Symbol": j["symbol"], "Side": j["side"].map({1: "BUY", -1: "SELL"}),
                          "TF": j["tf"], "Entry": j["entry"].round(5), "SL": j["sl"].round(5), "TP2": j["tp2"].round(5), "Score": j["score"].round(0),
-                         "Conf.": j["conf"], "Status": j["status"], "R": j["r"].round(2), "Closed": [ts_fmt(int(t), tzname) if pd.notna(t) else "–" for t in j["closed"]]})
+                         "Conf.": j["conf"], "Status": j["status"], "R": j["r"].round(2)})
     st.dataframe(view, hide_index=True, width="stretch")
     st.download_button("Download journal (CSV)", j.to_csv(index=False).encode(), file_name="signal_journal.csv")
 
@@ -1584,8 +2103,7 @@ def view_backtest(sym, ctx, cfg):
         st.error(a["error"])
         return
     tf = a["trade_tf"]
-    st.write(f"Replays the **technical score** of {sym} on {tf} bars: enter when |score| crosses ±{cfg['thr']}, "
-             f"SL = {cfg['mult']}×ATR, TP = {cfg['rr']:g}R, max hold 40 bars.")
+    st.write(f"Replays the **technical score** of {sym} on {tf} bars: SL = {cfg['mult']}×ATR, TP = {cfg['rr']:g}R.")
     if st.button("Run backtest"):
         d, sc = a["ind"][tf]
         st.session_state["bt"] = (sym, tf, r_stats(backtest(d, sc, cfg["thr"], cfg["mult"], cfg["rr"])), len(d))
@@ -1593,81 +2111,104 @@ def view_backtest(sym, ctx, cfg):
     if bt and bt[0] == sym and bt[1] == tf:
         s = bt[2]
         if not s:
-            st.info("No trades triggered in the available history.")
+            st.info("No trades triggered.")
         else:
             k = st.columns(5)
             k[0].metric("Trades", s["n"]); k[1].metric("Win rate", f"{s['win']:.0%}")
-            k[2].metric("Avg R / trade", f"{s['exp']:+.2f}"); k[3].metric("Profit factor", "∞" if s["pf"] == float("inf") else f"{s['pf']:.2f}")
-            k[4].metric("Max drawdown", f"{s['dd']:.1f} R")
+            k[2].metric("Avg R", f"{s['exp']:+.2f}"); k[3].metric("Profit factor", "∞" if s["pf"] == float("inf") else f"{s['pf']:.2f}")
+            k[4].metric("Max DD", f"{s['dd']:.1f} R")
             st.line_chart(pd.DataFrame({"Cumulative R": s["eq"]}))
 
 
 def view_about(ctx):
     st.markdown(f"""
-**Architecture & Sources**
-1. **Live Gold Chart & Spot Order Flow:** Embeds OANDA:XAUUSD via `thefreechart.com` and pulls live spot-gold taker buy/sell volume + L2 order book (`PAXGUSDT`, falling back to `XAUUSD=X` / `GC=F` if unavailable).
-2. **Buyer vs. Seller Order Flow:** Displays Buyer %, Seller %, Net Volume Delta, Cumulative Volume Delta (CVD), Momentum, and VIX Volatility Regime.
-3. **Dual-Groq AI (`GROQ_API_KEY`):** Uses `{GROQ_MODEL_FAST}` for fast news sentiment scoring and `{GROQ_MODEL_DEEP}` for deep trade-desk & macro briefings.
-4. **Honest Signals:** Outputs `BUY`, `SELL`, or `WAIT` with ATR/structure-based SL, TP1/TP2/TP3, position sizing, and a real forward Signal Journal.
+**3-Pillar Institutional Architecture**
+
+1. **Technical Analysis (15m / 1h / 4h / 1D):** Multi-timeframe EMA 20/50/200, MACD, ADX/+DI/−DI, RSI, Stochastic, Bollinger %B & ATR momentum.
+2. **Order Flow & Institutional Analysis:** Uses CME Futures volume (`GC=F` for Gold, `6E/6J/6B/6A/6C/6S/6N=F` for FX) to compute **CVD Delta**, **Institutional VWAP Z-score**, **Liquidity Sweeps / Stop Hunts**, **Fair Value Gaps (FVG)**, and **COMEX Futures-Spot Basis**.
+3. **Fundamental & Dual-Model Groq AI:**
+   - **`{GROQ_MODEL_FAST}`** scores breaking headlines from FXStreet, ForexLive, Investing.com, Kitco, MarketWatch, CNBC, FED, ECB, BOE & RBA in real time.
+   - **`{GROQ_MODEL_DEEP}`** synthesizes institutional trade-desk briefings & central-bank macro digests.
+4. **Honest WAIT / NO TRADE Gate:** A trade is only issued when Technicals, Order Flow, Fundamentals, Higher Timeframes, Feed Freshness, Event-Risk Guard, and Validated ML all align.
 """)
-    if ctx["news_err"] or ctx["cal_err"]:
-        st.warning(" | ".join(ctx["news_err"] + ([ctx["cal_err"]] if ctx["cal_err"] else [])))
 
 
 # =============================================================================== app
 def main():
-    st.set_page_config(page_title="FX & Gold Signal Terminal Pro", page_icon="📈", layout="wide")
+    st.set_page_config(page_title="MacroPulse FX — XAUUSD & FX Research Terminal", page_icon="📈", layout="wide")
     init_db()
     st.markdown("<style>.block-container{padding-top:1.4rem}</style>", unsafe_allow_html=True)
     with st.sidebar:
         st.header("Controls")
         sym = st.selectbox("Instrument", list(INSTR), index=0)
         style = st.selectbox("Trading style", list(STYLES), index=1)
-        wt = st.slider("Technical + Flow weight (%)", 0, 100, 60) / 100
+        wt = st.slider("Technical weight (%)", 0, 100, 45) / 100
+        wi = st.slider("Order Flow / Inst. weight (%)", 0, 100, 30) / 100
+        wf = st.slider("Fundamental weight (%)", 0, 100, 25) / 100
         thr = st.slider("Signal threshold (|score|)", 10, 60, 25)
         mult = st.slider("Stop-loss distance (× ATR)", 0.8, 3.0, 1.5, 0.1)
         rr = st.slider("Main take-profit (risk:reward)", 1.5, 4.0, 2.5, 0.5)
         structure = st.checkbox("Place stop beyond nearest swing high/low", True)
+        inst_gate = st.checkbox("Require Order Flow agreement (WAIT if opposed)", True)
+
         st.subheader("AI (Groq Dual-Model)")
         user_groq_key = st.text_input("Groq API Key", value="", type="password",
-                                      help=f"Fast: {GROQ_MODEL_FAST} | Deep: {GROQ_MODEL_DEEP}")
+                                      help=f"Uses {GROQ_MODEL_FAST} (fast news) & {GROQ_MODEL_DEEP} (briefings).")
         groq_key = resolve_groq_key(user_groq_key)
-        use_groq_news = st.checkbox(f"Score news with {GROQ_MODEL_FAST}", True)
-        st.subheader("Model")
-        ml_gate = st.checkbox("Let a validated model veto weak signals", True)
-        ml_ev = st.slider("Minimum expected value (R)", 0.0, 0.5, 0.10, 0.05)
-        st.subheader("Risk")
-        balance = st.number_input("Account balance (USD)", 100.0, 10_000_000.0, 1000.0, 100.0)
+        use_groq_news = st.checkbox(f"Fast news scoring ({GROQ_MODEL_FAST})", True)
+
+        st.subheader("Model & Risk")
+        ml_gate = st.checkbox("Let validated ML model veto weak signals", True)
+        ml_ev = st.slider("Min ML expected value (R)", 0.0, 0.5, 0.10, 0.05)
+        st.subheader("Broker / MT5 (VantageMarkets-Demo)")
+        meta_token_in = st.text_input("MetaApi Token (optional)", value="", type="password",
+                                      help="Connects MT5 account 11446482 (VantageMarkets-Demo) on Streamlit Cloud.")
+        meta_acct_in = st.text_input("MetaApi Account ID (optional)", value="")
+        meta_region = st.selectbox("MetaApi Region", ["singapore", "london", "new-york", "vint-hill"], index=0)
+        meta_suffix = st.text_input("MT5 Symbol Suffix (optional)", value="", help="e.g. '.a' or '+' if your broker uses suffixes")
+        auto_trade = st.checkbox("🤖 Auto-Execute valid BUY/SELL on MT5", False,
+                                 help="Automatically sends market orders with SL & TP2 when all gates PASS and no position is open on that symbol.")
+        meta_token = resolve_secret("METAAPI_TOKEN", meta_token_in)
+        meta_acct = resolve_secret("METAAPI_ACCOUNT_ID", meta_acct_in)
+        acct_info = get_broker_account(meta_token, meta_acct, meta_region)
+        live_bal = float(acct_info["balance"]) if (acct_info and acct_info.get("balance")) else 4833.69
+        if acct_info:
+            st.success(f"MT5 Connected · Bal ${live_bal:,.2f} · Eq ${float(acct_info.get('equity', live_bal)):,.2f}")
+        balance = st.number_input("Account balance (USD)", 100.0, 10_000_000.0, live_bal, 100.0)
         risk_pct = st.slider("Risk per trade (%)", 0.1, 5.0, 1.0, 0.1)
         guard = st.checkbox("Block signals around high-impact news", True)
         before = st.slider("…minutes before event", 5, 120, 30)
         after = st.slider("…minutes after event", 0, 60, 15)
-        offset = st.number_input("XAUUSD offset (broker − feed)", -100.0, 100.0, 0.0, 0.5)
-        log = st.checkbox("Record signals in the journal", True)
-        tzname = st.selectbox("Display timezone", ["Asia/Karachi", "UTC", "Europe/London", "America/New_York"], index=0)
-        auto = st.checkbox("Auto-refresh (live)", True)
-        every = st.slider("Refresh every (seconds)", 20, 300, 60, 10)
+        offset = st.number_input("XAUUSD offset (broker − Yahoo)", -100.0, 100.0, 0.0, 0.5)
+        log = st.checkbox("Record signals in journal", True)
+        tzname = st.selectbox("Timezone", ["Asia/Karachi", "UTC", "Europe/London", "America/New_York"], index=0)
+        auto = st.checkbox("Auto-refresh (continuous live)", True)
+        every = st.slider("Refresh every (seconds)", 10, 300, 30, 5)
 
-    cfg = dict(style=style, wt=wt, thr=thr, mult=mult, rr=rr, structure=structure, ml_gate=ml_gate, ml_ev=ml_ev, balance=balance,
-               risk_pct=risk_pct, guard=guard, before=before, after=after, offset=offset, log=log,
-               groq_key=groq_key, use_groq_news=use_groq_news)
+    cfg = dict(style=style, wt=wt, wi=wi, wf=wf, thr=thr, mult=mult, rr=rr, structure=structure,
+               inst_gate=inst_gate, ml_gate=ml_gate, ml_ev=ml_ev, balance=balance, risk_pct=risk_pct,
+               guard=guard, before=before, after=after, offset=offset, log=log,
+               groq_key=groq_key, use_groq_news=use_groq_news,
+               meta_token=meta_token, meta_acct=meta_acct, meta_region=meta_region, meta_suffix=meta_suffix, auto_trade=auto_trade)
 
-    st.title("📈 FX & Gold Signal Terminal Pro")
-    view = st.radio("View", ["Signal", "Scanner", "Currency Strength", "Fundamentals", "Model & Training", "Journal", "Backtest", "About"],
+    st.title("📈 MacroPulse FX — XAUUSD & FX Decision Terminal")
+    view = st.radio("View", ["Signal", "Scanner", "Currency Strength", "Fundamentals & Institutional", "Model & Training", "Journal", "Backtest", "About"],
                     horizontal=True, label_visibility="collapsed", key="view")
     live = auto and view in ("Signal", "Scanner")
 
     @st.fragment(run_every=every if live else None)
     def panel():
-        st.caption(f"Updated {tzfmt(utcnow(), tzname)} ({tzname}) · Live OANDA chart + Order Flow + Dual Groq AI")
+        st.caption(f"Updated {tzfmt(utcnow(), tzname)} ({tzname}) · Prices: Yahoo Finance (near-live, not zero-latency broker L2) · Groq {GROQ_MODEL_FAST} & {GROQ_MODEL_DEEP}")
         ctx = get_context(groq_key=groq_key, use_groq_news=use_groq_news)
+        if view in ("Signal", "Scanner", "Fundamentals & Institutional"):
+            render_news_bar(ctx, tzname)
         if view == "Signal":
             view_signal(sym, ctx, cfg, tzname)
         elif view == "Scanner":
             view_scanner(ctx, cfg)
         elif view == "Currency Strength":
             view_strength(ctx)
-        elif view == "Fundamentals":
+        elif view == "Fundamentals & Institutional":
             view_fundamentals(ctx, cfg, tzname)
         elif view == "Model & Training":
             view_model(sym, cfg)
